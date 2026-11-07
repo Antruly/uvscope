@@ -1,0 +1,4252 @@
+#include "application.h"
+
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <optional>
+#include <regex>
+#include <sstream>
+#include <thread>
+#include <type_traits>
+#include <vector>
+
+#include <uv.h>
+#include <nlohmann/json.hpp>
+#include <req/uvcpp_work.h>
+#include <uvcpp/uvcpp_config.h>
+#include <uvcpp/uvcpp_threadpool.h>
+#include <uvcpp/uvcpp_version.h>
+#include <ssl/uvcpp_ssl_context.h>
+#include <web/uvcpp_http_client.h>
+#include <web/uvcpp_http_request.h>
+#include <web/uvcpp_http_response.h>
+#include <web/uvcpp_ws_connection.h>
+#include <webapp/uvcpp_web_static.h>
+
+#include "certificate.h"
+#include "crypto.h"
+#include "http_probe.h"
+#include "ipc.h"
+#include "net_probe.h"
+#include "proxy_child.h"
+#include "tls_probe.h"
+#include "util.h"
+#include "version.h"
+
+namespace uvscope {
+namespace {
+
+volatile std::sig_atomic_t g_signal_stop = 0;
+
+extern "C" void handle_stop_signal(int) { g_signal_stop = 1;  }
+
+void send_json(uvcpp::uvcpp_web_response& resp, int status, const nlohmann::json& body) {
+  std::string text = body.dump();
+  resp.status(status).set_header("cache-control", "no-store").json_str(std::move(text));
+  resp.end();
+}
+
+void send_ok(uvcpp::uvcpp_web_response& resp, nlohmann::json body = nlohmann::json::object()) {
+  body["ok"] = true;
+  send_json(resp, 200, body);
+}
+
+void send_error(uvcpp::uvcpp_web_response& resp, int status, const std::string& error,
+                const std::string& code = std::string()) {
+  nlohmann::json body = {{"ok", false}, {"error", error}};
+  if (!code.empty()) body["code"] = code;
+  send_json(resp, status, body);
+}
+
+std::optional<nlohmann::json> parse_json(const uvcpp::uvcpp_web_request& req,
+                                         uvcpp::uvcpp_web_response& resp) {
+  if (!req.is_json()) {
+    send_error(resp, 415, "expected application/json", "unsupported_media_type");
+    return std::nullopt;
+  }
+  nlohmann::json body = nlohmann::json::parse(req.body_str(), nullptr, false);
+  if (body.is_discarded() || !body.is_object()) {
+    send_error(resp, 400, "invalid JSON body", "bad_request");
+    return std::nullopt;
+  }
+  return body;
+}
+
+std::string string_field(const nlohmann::json& body, const char* key,
+                         const std::string& fallback = std::string()) {
+  if (!body.contains(key) || !body[key].is_string()) return fallback;
+  return body[key].get<std::string>();
+}
+
+int int_field(const nlohmann::json& body, const char* key, int fallback) {
+  if (!body.contains(key) || !body[key].is_number_integer()) return fallback;
+  return body[key].get<int>();
+}
+
+bool bool_field(const nlohmann::json& body, const char* key, bool fallback) {
+  if (!body.contains(key) || !body[key].is_boolean()) return fallback;
+  return body[key].get<bool>();
+}
+
+bool safe_preview_base(const std::string& value) {
+  if (value.size() > 4096) return false;
+  if (value.rfind("http://", 0) != 0 && value.rfind("https://", 0) != 0) return false;
+  return value.find_first_of("\"'<>\r\n") == std::string::npos;
+}
+
+std::string html_attr_escape(const std::string& value) {
+  std::string out;
+  out.reserve(value.size());
+  for (char c : value) {
+    switch (c) {
+      case '&': out += "&amp;"; break;
+      case '"': out += "&quot;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      default: out.push_back(c); break;
+    }
+  }
+  return out;
+}
+
+std::string preview_document(std::string html, const std::string& base_url) {
+  if (base_url.empty()) return html;
+  const std::string base = "<base href=\"" + html_attr_escape(base_url) + "\">";
+  if (std::regex_search(html, std::regex("<head[^>]*>", std::regex::icase))) {
+    return std::regex_replace(html, std::regex("<head[^>]*>", std::regex::icase),
+                              "$&" + base, std::regex_constants::format_first_only);
+  }
+  if (std::regex_search(html, std::regex("<html[^>]*>", std::regex::icase))) {
+    return std::regex_replace(html, std::regex("<html[^>]*>", std::regex::icase),
+                              "$&<head>" + base + "</head>",
+                              std::regex_constants::format_first_only);
+  }
+  return "<head>" + base + "</head>" + html;
+}
+
+Socks5Proxy proxy_field(const nlohmann::json& body) {
+  Socks5Proxy proxy;
+  if (!body.contains("proxy") || !body["proxy"].is_object()) return proxy;
+  const auto& value = body["proxy"];
+  proxy.host = string_field(value, "host");
+  proxy.port = int_field(value, "port", 0);
+  proxy.username = string_field(value, "username");
+  proxy.password = string_field(value, "password");
+  return proxy;
+}
+
+
+template <typename WsConnection>
+struct TerminalWsAttachment {
+  TerminalManager* manager = nullptr;
+  std::string id;
+  WsConnection* conn = nullptr;
+  uv_timer_t* timer = nullptr;
+  std::uint64_t last_seq = 0;
+  bool exit_sent = false;
+  bool closing = false;
+};
+
+template <typename WsConnection>
+void terminal_ws_cleanup(uv_timer_t* timer) {
+  auto* att = static_cast<TerminalWsAttachment<WsConnection>*>(timer->data);
+  if (att == nullptr) return;
+  if (att->closing) return;
+  att->closing = true;
+  att->conn = nullptr;
+  uv_timer_stop(timer);
+  uv_close(reinterpret_cast<uv_handle_t*>(timer), [](uv_handle_t* handle) {
+    delete static_cast<TerminalWsAttachment<WsConnection>*>(handle->data);
+  });
+}
+
+template <typename WsConnection>
+void terminal_ws_tick(uv_timer_t* timer) {
+  auto* att = static_cast<TerminalWsAttachment<WsConnection>*>(timer->data);
+  if (att == nullptr || att->conn == nullptr || att->manager == nullptr) {
+    uv_timer_stop(timer);
+    return;
+  }
+  const auto result = att->manager->output(att->id, att->last_seq, 200);
+  if (!result.value("ok", false)) {
+    att->conn->close(uvcpp::ws_close_code::INTERNAL_ERROR, "terminal not found");
+    return;
+  }
+  if (result.value("missed", false)) {
+    static const std::string reset = R"({"type":"reset"})";
+    att->conn->send_text(reset.data(), reset.size());
+    att->last_seq = 0;
+  }
+  std::size_t sent_bytes = 0;
+  for (const auto& chunk : result["chunks"]) {
+    const auto decoded = base64_decode(chunk.value("data", std::string()));
+    if (!decoded) continue;
+    if (att->conn->send_binary(decoded->data(), decoded->size()) != 0) break;
+    att->last_seq = chunk.value("seq", att->last_seq);
+    sent_bytes += decoded->size();
+    if (sent_bytes >= 128 * 1024) break;
+  }
+  const auto session = result["session"];
+  const std::string state = session.value("state", std::string());
+  const bool isolated = session.value("isolated", false);
+  const std::uint64_t next_seq = result.value("nextSeq", std::uint64_t{0});
+  if (att->exit_sent && state == "running") {
+    // A supervised isolated child came back with a fresh shell. The output
+    // poll already reset the client because its sequence numbers restarted.
+    att->exit_sent = false;
+    uv_timer_start(timer, terminal_ws_tick<WsConnection>, 25, 25);
+  }
+  if (!att->exit_sent && (state == "exited" || state == "error") &&
+      att->last_seq >= next_seq) {
+    nlohmann::json message = {{"type", "exit"},
+                              {"state", state},
+                              {"code", session.value("exitCode", -1)}};
+    const std::string text = message.dump();
+    att->conn->send_text(text.data(), text.size());
+    att->exit_sent = true;
+    if (isolated) {
+      // Keep watching at a low rate so a supervisor restart can reattach.
+      uv_timer_start(timer, terminal_ws_tick<WsConnection>, 500, 500);
+    } else {
+      uv_timer_stop(timer);
+    }
+  }
+}
+
+
+void apply_terminal_command(const nlohmann::json& body, TerminalCommand* command) {
+  if (body.contains("command")) command->command = string_field(body, "command");
+  const std::string generic_name = string_field(body, "name");
+  if (!generic_name.empty()) {
+    command->name_en = generic_name;
+    command->name_zh = generic_name;
+  }
+  if (body.contains("nameEn")) command->name_en = string_field(body, "nameEn");
+  if (body.contains("nameZh")) command->name_zh = string_field(body, "nameZh");
+  const std::string generic_desc = string_field(body, "description");
+  if (!generic_desc.empty()) {
+    command->description_en = generic_desc;
+    command->description_zh = generic_desc;
+  }
+  if (body.contains("descriptionEn")) {
+    command->description_en = string_field(body, "descriptionEn");
+  }
+  if (body.contains("descriptionZh")) {
+    command->description_zh = string_field(body, "descriptionZh");
+  }
+  if (body.contains("category")) command->category = string_field(body, "category");
+  if (body.contains("platform")) command->platform = lower(string_field(body, "platform"));
+  if (body.contains("tags")) command->tags = string_field(body, "tags");
+  if (body.contains("quick")) command->quick = bool_field(body, "quick", false);
+}
+
+bool validate_terminal_command(const TerminalCommand& command, std::string* error) {
+  if (command.command.empty() || command.command.size() > 2048) {
+    if (error) *error = "command must be 1-2048 characters";
+    return false;
+  }
+  if (command.name_en.empty() && command.name_zh.empty()) {
+    if (error) *error = "name is required";
+    return false;
+  }
+  if (command.name_en.size() > 120 || command.name_zh.size() > 120) {
+    if (error) *error = "name must be at most 120 characters";
+    return false;
+  }
+  if (command.description_en.size() > 2000 || command.description_zh.size() > 2000) {
+    if (error) *error = "description must be at most 2000 characters";
+    return false;
+  }
+  if (command.category.empty() || command.category.size() > 40) {
+    if (error) *error = "category must be 1-40 characters";
+    return false;
+  }
+  if (command.platform != "linux" && command.platform != "windows" &&
+      command.platform != "both") {
+    if (error) *error = "platform must be linux, windows or both";
+    return false;
+  }
+  return true;
+}
+
+std::vector<ProxyRule> proxy_rules_field(const nlohmann::json& body, std::string* error) {
+  std::vector<ProxyRule> rules;
+  if (!body.contains("rules")) return rules;
+  if (!body["rules"].is_array()) {
+    if (error) *error = "rules must be an array";
+    return {};
+  }
+  if (body["rules"].size() > 64) {
+    if (error) *error = "at most 64 routing rules are allowed";
+    return {};
+  }
+  std::size_t index = 0;
+  for (const auto& item : body["rules"]) {
+    ++index;
+    const std::string label = "rule " + std::to_string(index);
+    if (!item.is_object()) {
+      if (error) *error = label + " must be an object";
+      return {};
+    }
+    ProxyRule rule;
+    rule.id = string_field(item, "id");
+    if (rule.id.empty()) rule.id = make_id();
+    rule.name = string_field(item, "name");
+    rule.enabled = bool_field(item, "enabled", true);
+    rule.match_type = lower(string_field(item, "matchType", "prefix"));
+    rule.pattern = string_field(item, "pattern");
+    rule.method = trim(string_field(item, "method"));
+    for (char& c : rule.method) {
+      c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    }
+    rule.host = lower(trim(string_field(item, "host")));
+    rule.header_name = trim(string_field(item, "headerName"));
+    rule.header_value = string_field(item, "headerValue");
+    rule.action = lower(string_field(item, "action", "redirect"));
+    rule.status = int_field(item, "status", 302);
+    rule.destination = string_field(item, "destination");
+    rule.preserve_query = bool_field(item, "preserveQuery", true);
+    if (rule.match_type != "exact" && rule.match_type != "prefix" &&
+        rule.match_type != "regex") {
+      if (error) *error = label + ": matchType must be exact, prefix or regex";
+      return {};
+    }
+    if (rule.pattern.size() > 512) {
+      if (error) *error = label + ": pattern must be at most 512 characters";
+      return {};
+    }
+    if (rule.pattern.empty() && rule.method.empty() && rule.host.empty() &&
+        rule.header_name.empty()) {
+      if (error) *error = label + ": needs a path pattern, method, host or header";
+      return {};
+    }
+    if (!rule.method.empty()) {
+      std::size_t start = 0;
+      while (start <= rule.method.size()) {
+        const std::size_t comma = rule.method.find(',', start);
+        const std::string token = trim(rule.method.substr(
+            start, comma == std::string::npos ? std::string::npos : comma - start));
+        if (token.empty() || token.size() > 20) {
+          if (error) *error = label + ": method must be a comma-separated list";
+          return {};
+        }
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+      }
+    }
+    if (rule.host.size() > 253 ||
+        rule.host.find_first_of(" \t\r\n/") != std::string::npos) {
+      if (error) *error = label + ": host is not a valid host name or *.suffix";
+      return {};
+    }
+    if (rule.header_name.size() > 128 ||
+        rule.header_name.find_first_of(":\r\n") != std::string::npos) {
+      if (error) *error = label + ": headerName is not a valid header";
+      return {};
+    }
+    if (rule.header_value.size() > 2048) {
+      if (error) *error = label + ": headerValue must be at most 2048 characters";
+      return {};
+    }
+    if (rule.match_type == "regex" && !rule.pattern.empty()) {
+      try {
+        std::regex compiled(rule.pattern);
+        (void)compiled;
+      } catch (const std::regex_error& err) {
+        if (error) *error = label + ": invalid regex (" + err.what() + ")";
+        return {};
+      }
+    }
+    if (rule.action != "redirect" && rule.action != "rewrite") {
+      if (error) *error = label + ": action must be redirect or rewrite";
+      return {};
+    }
+    if (rule.status != 301 && rule.status != 302 && rule.status != 303 &&
+        rule.status != 307 && rule.status != 308) {
+      if (error) *error = label + ": status must be 301, 302, 303, 307 or 308";
+      return {};
+    }
+    if (rule.destination.empty() || rule.destination.size() > 2048) {
+      if (error) *error = label + ": destination must be 1-2048 characters";
+      return {};
+    }
+    if (rule.action == "rewrite" && rule.destination.front() != '/' &&
+        rule.destination.front() != '$') {
+      if (error) *error = label + ": rewrite destinations must start with / or a variable";
+      return {};
+    }
+    rules.push_back(std::move(rule));
+  }
+  return rules;
+}
+
+std::vector<HttpHeaderInput> header_fields(const nlohmann::json& body) {
+  std::vector<HttpHeaderInput> headers;
+  if (!body.contains("headers") || !body["headers"].is_array()) return headers;
+  for (const auto& item : body["headers"]) {
+    if (!item.is_object()) continue;
+    const std::string name = string_field(item, "name");
+    if (name.empty()) continue;
+    headers.push_back({name, string_field(item, "value")});
+  }
+  return headers;
+}
+
+bool decode_body(const HttpProbeInput& input, std::string* body_out,
+                 std::string* error) {
+  if (input.body_encoding != "base64") {
+    *body_out = input.body;
+    return true;
+  }
+  const auto decoded = base64_decode(input.body);
+  if (!decoded) {
+    if (error) *error = "body is not valid base64";
+    return false;
+  }
+  *body_out = *decoded;
+  return true;
+}
+
+bool validate_workspace(const nlohmann::json& workspace, std::string* error) {
+  if (!workspace.is_object()) {
+    if (error) *error = "workspace must be an object";
+    return false;
+  }
+  const auto check_string = [error](const nlohmann::json& value, std::size_t limit,
+                                    const char* label) {
+    if (!value.is_string() || value.get<std::string>().size() > limit) {
+      if (error) *error = std::string(label) + " must be a string of at most " +
+                          std::to_string(limit) + " characters";
+      return false;
+    }
+    return true;
+  };
+  const auto limits = [error](const nlohmann::json& value, const char* label,
+                              std::size_t limit) {
+    if (!value.is_array() || value.size() > limit) {
+      if (error) *error = std::string(label) + " must be an array of at most " +
+                          std::to_string(limit) + " items";
+      return false;
+    }
+    return true;
+  };
+  if (workspace.contains("activeEnvironmentId") &&
+      !check_string(workspace["activeEnvironmentId"], 128, "activeEnvironmentId")) {
+    return false;
+  }
+  if (!limits(workspace.value("environments", nlohmann::json::array()),
+              "environments", 50)) {
+    return false;
+  }
+  for (const auto& environment : workspace.value("environments", nlohmann::json::array())) {
+    if (!environment.is_object() ||
+        !check_string(environment.value("id", nlohmann::json("")), 128, "environment id") ||
+        !check_string(environment.value("name", nlohmann::json("")), 128, "environment name")) {
+      return false;
+    }
+    const auto variables = environment.value("variables", nlohmann::json::array());
+    if (!limits(variables, "environment variables", 200)) return false;
+    for (const auto& variable : variables) {
+      if (!variable.is_object() ||
+          !check_string(variable.value("key", nlohmann::json("")), 128, "variable key") ||
+          !check_string(variable.value("value", nlohmann::json("")), 8192, "variable value")) {
+        return false;
+      }
+    }
+  }
+  const auto collections = workspace.value("collections", nlohmann::json::array());
+  if (!limits(collections, "collections", 100)) return false;
+  for (const auto& collection : collections) {
+    if (!collection.is_object() ||
+        !check_string(collection.value("id", nlohmann::json("")), 128, "collection id") ||
+        !check_string(collection.value("name", nlohmann::json("")), 128, "collection name")) {
+      return false;
+    }
+    const auto items = collection.value("items", nlohmann::json::array());
+    if (!limits(items, "collection items", 500)) return false;
+    for (const auto& item : items) {
+      if (!item.is_object() ||
+          !check_string(item.value("name", nlohmann::json("")), 128, "item name") ||
+          !check_string(item.value("method", nlohmann::json("GET")), 20, "item method") ||
+          !check_string(item.value("url", nlohmann::json("")), 4096, "item URL") ||
+          !check_string(item.value("body", nlohmann::json("")), 262144, "item body")) {
+        return false;
+      }
+      const auto headers = item.value("headers", nlohmann::json::array());
+      if (!limits(headers, "item headers", 100)) return false;
+      for (const auto& header : headers) {
+        if (!header.is_object() ||
+            !check_string(header.value("name", nlohmann::json("")), 128, "header name") ||
+            !check_string(header.value("value", nlohmann::json("")), 8192, "header value")) {
+          return false;
+        }
+      }
+    }
+  }
+  if (workspace.dump().size() > 2 * 1024 * 1024) {
+    if (error) *error = "workspace exceeds 2 MiB";
+    return false;
+  }
+  return true;
+}
+
+void audit_event(Store& store, const uvcpp::uvcpp_web_request& req,
+                 const User& user, const std::string& action,
+                 const std::string& target, const std::string& detail) {
+  store.audit(user.id, user.username, action, target, detail, req.peer_ip());
+}
+
+void audit_event(Store& store, const uvcpp::uvcpp_web_request& req,
+                 const std::string& username, const std::string& action,
+                 const std::string& target, const std::string& detail) {
+  store.audit(0, username, action, target, detail, req.peer_ip());
+}
+
+HttpProbeInput http_input_field(const nlohmann::json& body) {
+  HttpProbeInput input;
+  input.url = string_field(body, "url");
+  input.method = string_field(body, "method", "GET");
+  input.headers = header_fields(body);
+  input.body = string_field(body, "body");
+  input.body_encoding = lower(string_field(body, "bodyEncoding", "text"));
+  input.timeout_ms = int_field(body, "timeoutMs", 20000);
+  input.protocol = string_field(body, "protocol", "auto");
+  input.insecure = bool_field(body, "insecure", false);
+  // `decompress` is the current name; `compression` is kept as an alias for
+  // older clients. Without either field, decode by default.
+  if (body.contains("decompress")) {
+    input.decompress = bool_field(body, "decompress", true);
+  } else if (body.contains("compression")) {
+    input.decompress = bool_field(body, "compression", true);
+  }
+  input.proxy = proxy_field(body);
+  input.max_body_bytes = 4 * 1024 * 1024;
+  return input;
+}
+
+std::vector<int> version_parts(std::string text) {
+  text = trim(text);
+  if (!text.empty() && (text[0] == 'v' || text[0] == 'V')) text.erase(text.begin());
+  std::vector<int> parts;
+  std::string current;
+  for (char c : text) {
+    if (c >= '0' && c <= '9') {
+      current.push_back(c);
+    } else if (!current.empty()) {
+      parts.push_back(std::atoi(current.c_str()));
+      current.clear();
+      if (c == '-') break;
+    }
+  }
+  if (!current.empty()) parts.push_back(std::atoi(current.c_str()));
+  while (parts.size() < 3) parts.push_back(0);
+  return parts;
+}
+
+bool version_newer(const std::string& latest, const std::string& current) {
+  const auto a = version_parts(latest);
+  const auto b = version_parts(current);
+  return a > b;
+}
+
+std::string host_for_url(const std::string& configured) {
+  if (configured.empty() || configured == "0.0.0.0" || configured == "::" || configured == "[::]") {
+    return "127.0.0.1";
+  }
+  if (configured.find(':') != std::string::npos && configured.front() != '[') {
+    return "[" + configured + "]";
+  }
+  return configured;
+}
+
+void open_browser(const std::string& url) {
+#if defined(_WIN32)
+  std::string command = "start \"\" \"" + url + "\"";
+#elif defined(__APPLE__)
+  std::string command = "open \"" + url + "\" >/dev/null 2>&1 &";
+#else
+  std::string command = "xdg-open \"" + url + "\" >/dev/null 2>&1 &";
+#endif
+  const int ignored = std::system(command.c_str());
+  (void)ignored;
+}
+
+std::string platform_name() {
+#if defined(_WIN32)
+  return "Windows";
+#elif defined(__APPLE__)
+  return "macOS";
+#elif defined(__linux__)
+  return "Linux";
+#else
+  return "Unknown";
+#endif
+}
+
+bool module_id_valid(const std::string& module) {
+  return module == "http" || module == "websocket" || module == "tcpudp" || module == "soap" ||
+         module == "tls" || module == "proxy" || module == "terminal" || module == "all";
+}
+
+}  // namespace
+
+Application::Application(AppOptions options)
+    : options_(std::move(options)),
+      store_(),
+      auth_(store_),
+      proxies_(nullptr),
+      app_(),
+      started_(std::chrono::steady_clock::now()),
+      started_at_(now_iso8601()) {}
+
+Application::~Application() {
+  if (update_thread_.joinable()) update_thread_.join();
+  // The watchdog reads the managers through callbacks; stop it before any of
+  // them are reset.
+  if (supervisor_) supervisor_->stop();
+
+  terminal_.reset();
+  socks5_.reset();
+  transport_.reset();
+
+  if (proxies_) proxies_->stop_all();
+}
+
+void Application::supervise_proxy(const ProxyConfig& config, bool desired) {
+  if (!supervisor_) return;
+  const std::string id = config.id;
+  supervisor_->register_service(
+      "proxy", id, config.name, desired,
+      [this, id](std::string* error) { return proxies_->start(id, error); },
+      [this, id](std::string* error) { return proxies_->stop(id, error); },
+      [this, id] { return proxies_->is_running(id); });
+}
+
+void Application::supervise_listener(const ListenerConfig& config, bool desired) {
+  if (!supervisor_ || !transport_) return;
+  const std::string id = config.id;
+  const std::string name = config.name.empty() ? id : config.name;
+  supervisor_->register_service(
+      "listener", id, name, desired,
+      [this, id](std::string* error) { return transport_->start_listener(id, error); },
+      [this, id](std::string* error) { return transport_->stop_listener(id, error); },
+      [this, id] { return transport_->listener_running(id); });
+}
+
+void Application::supervise_socks5(const Socks5ServerConfig& config, bool desired) {
+  if (!supervisor_ || !socks5_) return;
+  const std::string id = config.id;
+  const std::string name = config.name.empty() ? id : config.name;
+  supervisor_->register_service(
+      "socks5", id, name, desired,
+      [this, id](std::string* error) { return socks5_->start_server(id, error); },
+      [this, id](std::string* error) { return socks5_->stop_server(id, error); },
+      [this, id] { return socks5_->server_running(id); });
+}
+
+void Application::supervise_terminal(const std::string& id, const std::string& name) {
+  if (!supervisor_ || !terminal_) return;
+  supervisor_->register_service(
+      "terminal", id, name.empty() ? id : name, true,
+      [this, id](std::string* error) { return terminal_->restart(id, error); },
+      [this, id](std::string* error) { return terminal_->stop_runtime(id, error); },
+      [this, id] { return terminal_->session_running(id); });
+}
+
+void Application::unsupervise_terminals() {
+  if (supervisor_) supervisor_->unregister_kind("terminal");
+}
+
+bool Application::initialize() {
+  std::string error;
+  if (!ensure_directory(options_.data_dir, &error)) {
+    std::fprintf(stderr, "uvscope: cannot create data directory: %s\n", error.c_str());
+    return false;
+  }
+  if (!store_.open(options_.data_dir / "uvscope.db", &error)) {
+    std::fprintf(stderr, "uvscope: cannot open database: %s\n", error.c_str());
+    return false;
+  }
+  proxies_.reset(new ProxyManager(store_, options_.self_path));
+  supervisor_.reset(new Supervisor(
+      [this](std::function<void()> fn) { app_.post(std::move(fn)); }));
+  transport_.reset(new TransportManager(options_.self_path));
+  if (!transport_->available()) {
+    std::fprintf(stderr, "uvscope: transport sessions unavailable: %s\n",
+                 transport_->start_error().c_str());
+  } else {
+    for (const auto& listener : store_.listeners()) {
+      if (!transport_->add_listener(listener, nullptr)) continue;
+      supervise_listener(listener, listener.auto_start);
+      if (listener.auto_start) transport_->start_listener(listener.id, nullptr);
+    }
+  }
+  for (const auto& config : store_.proxies()) {
+    supervise_proxy(config, config.auto_start);
+  }
+  socks5_.reset(new Socks5Manager(options_.self_path));
+  for (const auto& server : store_.socks5_servers()) {
+    if (!socks5_->add_server(server, nullptr)) continue;
+    supervise_socks5(server, server.auto_start);
+    if (server.auto_start) socks5_->start_server(server.id, nullptr);
+  }
+  certificates_.reset(new CertificateManager(options_.data_dir / "certs"));
+  downloads_.reset(new DownloadManager(options_.data_dir));
+  ws_.reset(new WsManager());
+  quic_.reset(new QuicManager());
+  terminal_.reset(new TerminalManager(options_.self_path));
+  if (!terminal_->available()) {
+    std::fprintf(stderr, "uvscope: terminal sessions unavailable: %s\n",
+                 terminal_->start_error().c_str());
+  }
+  web_root_ = options_.web_root.string();
+  if (!web_root_.empty()) {
+    std::error_code ec;
+    web_root_ = std::filesystem::weakly_canonical(options_.web_root, ec).string();
+  }
+
+  app_.set_host(options_.host)
+      .set_port(options_.port)
+      .set_max_body_size(16 * 1024 * 1024)
+      .set_access_log(false)
+      .set_server_header("uvscope")
+      .set_compression(true)
+      .set_shutdown_grace_ms(1500);
+  if (!options_.tls_cert.empty() || !options_.tls_key.empty()) {
+    if (options_.tls_cert.empty() || options_.tls_key.empty()) {
+      std::fprintf(stderr, "uvscope: --tls-cert and --tls-key must be supplied together\n");
+      return false;
+    }
+    app_.enable_ssl(options_.tls_cert, options_.tls_key);
+    if (!app_.ssl_error().empty()) {
+      std::fprintf(stderr, "uvscope: TLS setup failed: %s\n", app_.ssl_error().c_str());
+      return false;
+    }
+  }
+
+  register_middleware();
+  register_public_routes();
+  register_auth_routes();
+  register_dashboard_routes();
+  register_debug_routes();
+  register_socks5_routes();
+  register_terminal_routes();
+  register_ws_routes();
+  register_quic_routes();
+  register_certificate_routes();
+  register_proxy_routes();
+  register_admin_routes();
+  register_update_routes();
+  install_static();
+  return true;
+}
+
+int Application::run() {
+  uvcpp::uvcpp_set_threadpool_size(0);
+  if (options_.self_check) return self_check();
+  if (!initialize()) return 1;
+
+  const int rc = app_.start();
+  if (rc != 0) {
+    std::fprintf(stderr, "uvscope: failed to listen on %s:%d: %s\n", options_.host.c_str(),
+                 options_.port, uv_error_string(rc).c_str());
+    return 1;
+  }
+
+  g_signal_stop = 0;
+  std::signal(SIGINT, handle_stop_signal);
+  std::signal(SIGTERM, handle_stop_signal);
+  std::thread watcher([] {
+    while (g_signal_stop == 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    }
+  });
+  watcher.detach();
+
+  const bool tls = !options_.tls_cert.empty();
+  const std::string url = std::string(tls ? "https://" : "http://") + host_for_url(options_.host) +
+                          ":" + std::to_string(app_.bound_port());
+  std::printf("uvscope %s\n", UVSCOPE_VERSION);
+  std::printf("  workbench : %s\n", url.c_str());
+  std::printf("  data      : %s\n", store_.database_path().string().c_str());
+  std::printf("  web root  : %s\n", web_root_.c_str());
+  std::printf("  libuvcpp  : %s\n", uvcpp::version_string());
+  std::printf("  engine    : libuv %s\n", libuv_version_string().c_str());
+  std::fflush(stdout);
+  if (options_.open_browser) open_browser(url);
+
+  // The app runs its loop on a background thread. Wake periodically to notice
+  // a signal and to run the optional GitHub release check without blocking the
+  // control plane.
+  auto next_update = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+  while (app_.running() && g_signal_stop == 0) {
+    if (std::chrono::steady_clock::now() >= next_update) {
+      const bool auto_update = store_.setting("update.auto", "1") == "1";
+      if (auto_update) {
+        if (update_thread_.joinable()) update_thread_.join();
+        update_thread_ = std::thread([this] {
+          try {
+            update_payload();
+          } catch (...) {
+            // A release check is best-effort; never terminate the daemon.
+          }
+        });
+      }
+      const int hours = std::max(1, std::atoi(store_.setting("update.interval", "24").c_str()));
+      next_update = std::chrono::steady_clock::now() + std::chrono::hours(hours);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  }
+
+  if (supervisor_) supervisor_->stop();
+
+  app_.stop();
+
+  app_.join();
+
+  if (supervisor_) supervisor_.reset();
+  if (update_thread_.joinable()) update_thread_.join();
+  if (proxies_) proxies_->stop_all();
+  if (downloads_) downloads_.reset();
+  if (ws_) ws_.reset();
+  if (quic_) quic_.reset();
+  store_.close();
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Middleware
+// ---------------------------------------------------------------------------
+void Application::register_middleware() {
+  app_.use([](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
+              uvcpp::uvcpp_web_next next) {
+    resp.set_header("x-content-type-options", "nosniff");
+    resp.set_header("x-frame-options", "DENY");
+    resp.set_header("referrer-policy", "no-referrer");
+    resp.set_header("permissions-policy", "camera=(), microphone=(), geolocation=()");
+    resp.set_header("content-security-policy",
+                    // User-authored pre/post-request scripts run through new Function(), so the
+    // SPA needs 'unsafe-eval'. Everything else stays same-origin only.
+    "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+                    "img-src 'self' data: blob: http: https:; "
+                    "media-src 'self' data: blob: http: https:; "
+                    "font-src 'self' data:; connect-src 'self' ws: wss: http: https:; "
+                    "frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; "
+                    "form-action 'self'");
+    next();
+  });
+}
+
+void Application::install_static() {
+  uvcpp::uvcpp_web_static_options opts;
+  opts.spa_fallback = true;
+  opts.spa_file = "index.html";
+  opts.range = true;
+  opts.etag = true;
+  opts.last_modified = true;
+  opts.cache_control = "no-cache";
+  opts.max_file_size = 64 * 1024 * 1024;
+  if (std::filesystem::exists(std::filesystem::path(web_root_) / "index.html")) {
+    app_.serve_static("/", web_root_, opts);
+  } else {
+    app_.get("/", [this](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
+                         uvcpp::uvcpp_web_next) {
+      resp.status(503).html(
+          "<!doctype html><meta charset=utf-8><title>uvscope</title>"
+          "<style>body{font:16px/1.6 system-ui;background:#0d1117;color:#e6edf3;padding:3rem}"
+          "code{background:#161b22;padding:.2em .4em;border-radius:4px}</style>"
+          "<h1>uvscope</h1><p>The frontend bundle was not found.</p>"
+          "<p>Build it with <code>npm --prefix web ci && npm --prefix web run build</code>, "
+          "or pass <code>--web-root</code>.</p><p>API health: <code>/api/health</code></p>");
+      resp.end();
+    });
+  }
+  app_.any("/api/*path", [](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                            uvcpp::uvcpp_web_next) {
+    send_error(resp, 404, "API route not found: " + req.path(), "not_found");
+  });
+  app_.any("/api", [](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
+                      uvcpp::uvcpp_web_next) {
+    send_error(resp, 404, "API route not found", "not_found");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Public routes
+// ---------------------------------------------------------------------------
+void Application::register_public_routes() {
+  app_.get("/api/health", [this](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
+                                 uvcpp::uvcpp_web_next) {
+    send_ok(resp, {{"name", "uvscope"},
+                   {"version", UVSCOPE_VERSION},
+                   {"libuvcpp", uvcpp::version_string()},
+                   {"uptimeSeconds",
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - started_)
+                        .count()},
+                   {"setupRequired", !store_.initialized()},
+                   {"capabilities",
+                    {{"http2", UVCPP_NGHTTP2_ENABLE != 0},
+                     {"http3", UVCPP_HTTP3_ENABLE != 0},
+                     {"quic", UVCPP_QUIC_ENABLE != 0},
+                     {"brotli", UVCPP_BROTLI_ENABLE != 0}}}});
+  });
+
+  app_.get("/api/setup/status", [this](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const bool initialized = store_.initialized();
+    send_json(resp, 200,
+              {{"ok", true},
+               {"initialized", initialized},
+               {"setupRequired", !initialized},
+               {"version", UVSCOPE_VERSION},
+               {"libuvcpp", uvcpp::version_string()},
+               {"dataDir", store_.database_path().parent_path().string()}});
+  });
+
+  app_.post("/api/setup/init", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next) {
+    if (store_.initialized()) {
+      send_error(resp, 409, "uvscope is already initialized", "already_initialized");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string username = string_field(*body, "username");
+    const std::string password = string_field(*body, "password");
+    if (username.empty() || password.empty()) {
+      send_error(resp, 400, "username and password are required", "bad_request");
+      return;
+    }
+    std::string error;
+    if (!store_.initialize_admin(username, password, &error)) {
+      send_error(resp, 400, error, "setup_failed");
+      return;
+    }
+    const auto user = store_.user_by_username(username);
+    if (!user) {
+      send_error(resp, 500, "administrator created but could not be reloaded");
+      return;
+    }
+    audit_event(store_, req, *user, "setup.init", username,
+                "initial administrator created");
+    const std::string token = store_.create_session(user->id);
+    Auth::set_cookie(resp, token, 7 * 24 * 60 * 60, !options_.tls_cert.empty());
+    store_.set_last_login(user->id);
+    send_json(resp, 200, {{"ok", true}, {"user", user_json(*user)},
+                          {"modules", store_.module_states()}});
+  });
+
+  app_.post("/api/auth/login", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next) {
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string username = string_field(*body, "username");
+    const std::string password = string_field(*body, "password");
+    if (username.empty() || password.empty()) {
+      send_error(resp, 400, "username and password are required", "bad_request");
+      return;
+    }
+    std::string error;
+    const auto user = store_.verify_login(username, password, &error);
+    if (!user) {
+      audit_event(store_, req, username, "auth.login_failed", username,
+                  "invalid credentials");
+      send_error(resp, 401, "invalid username or password", "invalid_credentials");
+      return;
+    }
+    audit_event(store_, req, *user, "auth.login", username, "");
+    const std::string token = store_.create_session(user->id);
+    Auth::set_cookie(resp, token, 7 * 24 * 60 * 60, !options_.tls_cert.empty());
+    store_.set_last_login(user->id);
+    send_json(resp, 200, {{"ok", true}, {"user", user_json(*user)},
+                          {"modules", store_.module_states()}});
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated routes
+// ---------------------------------------------------------------------------
+void Application::register_auth_routes() {
+  app_.post("/api/auth/logout", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto current = auth_.current(req);
+    if (current) {
+      audit_event(store_, req, current->user, "auth.logout", current->user.username, "");
+    }
+    const std::string token = session_token(req);
+    if (!token.empty()) store_.delete_session(token);
+    Auth::clear_cookie(resp);
+    send_ok(resp);
+  });
+
+  app_.get("/api/auth/me", [this](uvcpp::uvcpp_web_request& req,
+                                  uvcpp::uvcpp_web_response& resp,
+                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    send_json(resp, 200,
+              {{"ok", true},
+               {"user", user_json(principal->user)},
+               {"modules", store_.module_states()},
+               {"permissions",
+                {{"admin.users", role_can(principal->user.role, "admin.users")},
+                 {"admin.settings", role_can(principal->user.role, "admin.settings")},
+                 {"admin.reset", role_can(principal->user.role, "admin.reset")},
+                 {"debug", role_can(principal->user.role, "debug")}}}});
+  });
+
+  app_.get("/api/auth/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                         uvcpp::uvcpp_web_response& resp,
+                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    const std::string token = session_token(req);
+    const std::string current = token.empty() ? std::string() : sha256_hex(token);
+    const bool admin = principal->user.role == "admin";
+    nlohmann::json sessions = nlohmann::json::array();
+    for (const auto& info : store_.active_sessions()) {
+      if (!admin && info.user_id != principal->user.id) continue;
+      sessions.push_back({{"id", info.id},
+                          {"userId", info.user_id},
+                          {"username", info.username},
+                          {"role", info.role},
+                          {"createdAt", info.created_at},
+                          {"expiresAt", info.expires_at},
+                          {"current", info.id == current}});
+    }
+    send_json(resp, 200, {{"ok", true}, {"sessions", sessions}});
+  });
+
+  app_.del("/api/auth/sessions/:id", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id == nullptr || id->empty()) {
+      send_error(resp, 400, "session id is required", "bad_request");
+      return;
+    }
+    const auto sessions = store_.active_sessions();
+    const auto target = std::find_if(
+        sessions.begin(), sessions.end(),
+        [&id](const SessionInfo& info) { return info.id == *id; });
+    if (target == sessions.end() ||
+        (principal->user.role != "admin" &&
+         target->user_id != principal->user.id)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    const std::string username = target->username;
+    store_.delete_session_by_hash(*id);
+    audit_event(store_, req, principal->user, "auth.session_revoke", username, "");
+    send_ok(resp);
+  });
+
+  app_.post("/api/auth/password", [this](uvcpp::uvcpp_web_request& req,
+                                         uvcpp::uvcpp_web_response& resp,
+                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string old_password = string_field(*body, "currentPassword");
+    const std::string new_password = string_field(*body, "newPassword");
+    std::string error;
+    if (!store_.verify_login(principal->user.username, old_password, &error)) {
+      send_error(resp, 400, "current password is incorrect", "invalid_credentials");
+      return;
+    }
+    if (!store_.change_password(principal->user.id, new_password, &error)) {
+      send_error(resp, 400, error, "password_change_failed");
+      return;
+    }
+    audit_event(store_, req, principal->user, "auth.password",
+                principal->user.username, "sessions rotated");
+    store_.delete_sessions_for_user(principal->user.id);
+    const std::string token = store_.create_session(principal->user.id);
+    Auth::set_cookie(resp, token, 7 * 24 * 60 * 60, !options_.tls_cert.empty());
+    send_ok(resp);
+  });
+}
+
+nlohmann::json Application::user_json(const User& user) const {
+  return {{"id", user.id},
+          {"username", user.username},
+          {"role", user.role},
+          {"roleDescription", role_permission_summary(user.role)},
+          {"enabled", user.enabled},
+          {"createdAt", user.created_at},
+          {"lastLogin", user.last_login}};
+}
+
+// ---------------------------------------------------------------------------
+// Dashboard / history
+// ---------------------------------------------------------------------------
+void Application::register_dashboard_routes() {
+  app_.get("/api/dashboard", [this](uvcpp::uvcpp_web_request& req,
+                                    uvcpp::uvcpp_web_response& resp,
+                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    const auto recent = store_.history("", 24);
+    nlohmann::json activity = nlohmann::json::array();
+    std::map<std::string, std::int64_t> counts;
+    for (const auto& item : recent) {
+      counts[item.kind] += 1;
+      activity.push_back({{"id", item.id},
+                          {"kind", item.kind},
+                          {"summary", item.summary},
+                          {"status", item.status},
+                          {"httpStatus", item.http_status},
+                          {"latencyMs", item.latency_ms},
+                          {"sizeBytes", item.size_bytes},
+                          {"createdAt", item.created_at}});
+    }
+    const auto uptime = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now() - started_)
+                            .count();
+    send_json(resp, 200,
+              {{"ok", true},
+               {"server",
+                {{"version", UVSCOPE_VERSION},
+                 {"libuvcpp", uvcpp::version_string()},
+                 {"libuv", libuv_version_string()},
+                 {"platform", platform_name()},
+                 {"startedAt", started_at_},
+                 {"uptimeSeconds", uptime},
+                 {"host", options_.host},
+                 {"port", options_.port},
+                 {"tls", !options_.tls_cert.empty()},
+                 {"dataDir", store_.database_path().parent_path().string()},
+                 {"webRoot", web_root_},
+                 {"rssKb", resident_memory_kb()}}},
+               {"metrics",
+                {{"httpRequests", metrics_.http_requests.load()},
+                 {"httpErrors", metrics_.http_errors.load()},
+                 {"tcpProbes", metrics_.tcp_probes.load()},
+                 {"udpProbes", metrics_.udp_probes.load()},
+                 {"tlsInspections", metrics_.tls_inspections.load()},
+                 {"proxyRequests", proxies_ ? proxies_->total_requests() : 0},
+                 {"proxyErrors", proxies_ ? proxies_->total_errors() : 0},
+                 {"activeProxies", proxies_ ? proxies_->active_count() : 0},
+                 {"users", store_.user_count()},
+                 {"historyEntries", recent.size()}}},
+               {"activityCounts", counts},
+               {"modules", store_.module_states()},
+               {"proxies", proxy_view()},
+               {"recent", activity}});
+  });
+
+  app_.get("/api/history", [this](uvcpp::uvcpp_web_request& req,
+                                  uvcpp::uvcpp_web_response& resp,
+                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "history.read");
+    if (!principal) return;
+    const std::string* kind = req.query("kind");
+    const std::string* limit_text = req.query("limit");
+    int limit = 100;
+    if (limit_text != nullptr) {
+      const int parsed = std::atoi(limit_text->c_str());
+      if (parsed > 0) limit = parsed;
+    }
+    nlohmann::json entries = nlohmann::json::array();
+    for (const auto& item : store_.history(kind ? *kind : std::string(), limit)) {
+      nlohmann::json detail = nlohmann::json::parse(item.detail, nullptr, false);
+      if (detail.is_discarded()) detail = nlohmann::json::object();
+      entries.push_back({{"id", item.id},
+                         {"kind", item.kind},
+                         {"summary", item.summary},
+                         {"status", item.status},
+                         {"httpStatus", item.http_status},
+                         {"latencyMs", item.latency_ms},
+                         {"sizeBytes", item.size_bytes},
+                         {"detail", detail},
+                         {"createdAt", item.created_at}});
+    }
+    send_json(resp, 200, {{"ok", true}, {"entries", entries}});
+  });
+
+  app_.del("/api/history", [this](uvcpp::uvcpp_web_request& req,
+                                  uvcpp::uvcpp_web_response& resp,
+                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.reset");
+    if (!principal) return;
+    const std::string* kind = req.query("kind");
+    std::string error;
+    if (!store_.clear_history(kind ? *kind : std::string(), &error)) {
+      send_error(resp, 500, error);
+      return;
+    }
+    send_ok(resp);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Debug modules
+// ---------------------------------------------------------------------------
+void Application::register_debug_routes() {
+  app_.post("/api/http/send", [this](uvcpp::uvcpp_web_request& req,
+                                     uvcpp::uvcpp_web_response& resp,
+                                     uvcpp::uvcpp_web_next next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string client_request_id = string_field(*body, "clientRequestId");
+    if (!client_request_id.empty() &&
+        (client_request_id.size() > 80 ||
+         !std::all_of(client_request_id.begin(), client_request_id.end(),
+                      [](unsigned char c) {
+                        return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.';
+                      }))) {
+      send_error(resp, 400, "invalid clientRequestId", "bad_request");
+      return;
+    }
+
+    HttpProbeInput input = http_input_field(*body);
+    if (input.url.empty()) {
+      send_error(resp, 400, "url is required", "bad_request");
+      return;
+    }
+    std::string body_error;
+    if (!decode_body(input, &input.body, &body_error)) {
+      send_error(resp, 400, body_error, "bad_request");
+      return;
+    }
+
+    std::string probe_key;
+    if (!client_request_id.empty()) {
+      probe_key = std::to_string(principal->user.id) + ":" + client_request_id;
+      auto cancellation = std::make_shared<HttpProbeCancellation>();
+      input.cancellation = cancellation;
+      bool duplicate = false;
+      {
+        std::lock_guard<std::mutex> lock(http_probes_mutex_);
+        duplicate = http_probes_.find(probe_key) != http_probes_.end();
+        if (!duplicate) {
+          http_probes_.emplace(probe_key,
+                               ActiveHttpProbe{principal->user.id, cancellation});
+        }
+      }
+      if (duplicate) {
+        send_error(resp, 409, "request id is already in use", "conflict");
+        return;
+      }
+    }
+
+    const bool queued = post_job(
+        [input] { return JobResult{200, run_http_probe(input)}; }, &resp, next,
+        [this, user = principal->user, probe_key](JobResult& result) {
+          if (!probe_key.empty()) {
+            std::lock_guard<std::mutex> lock(http_probes_mutex_);
+            http_probes_.erase(probe_key);
+          }
+          if (result.body.value("cancelled", false)) return;
+          const bool ok = result.body.value("ok", false);
+          if (ok) {
+            metrics_.http_requests.fetch_add(1);
+          } else {
+            metrics_.http_errors.fetch_add(1);
+          }
+          const std::string summary =
+              result.body.value("request", nlohmann::json::object()).value("method", std::string("HTTP")) +
+              " " + result.body.value("request", nlohmann::json::object()).value("url", std::string());
+          Principal owner;
+          owner.user = user;
+          add_history(owner, "http", summary, result.body);
+        });
+    if (!queued && !probe_key.empty()) {
+      std::lock_guard<std::mutex> lock(http_probes_mutex_);
+      http_probes_.erase(probe_key);
+    }
+  });
+
+  app_.post("/api/http/cancel", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string request_id = string_field(*body, "requestId");
+    if (request_id.empty() || request_id.size() > 80 ||
+        !std::all_of(request_id.begin(), request_id.end(),
+                     [](unsigned char c) {
+                       return std::isalnum(c) != 0 || c == '-' || c == '_' || c == '.';
+                     })) {
+      send_error(resp, 400, "invalid requestId", "bad_request");
+      return;
+    }
+    const std::string key = std::to_string(principal->user.id) + ":" + request_id;
+    std::shared_ptr<HttpProbeCancellation> cancellation;
+    {
+      std::lock_guard<std::mutex> lock(http_probes_mutex_);
+      auto it = http_probes_.find(key);
+      if (it != http_probes_.end()) cancellation = it->second.cancellation;
+    }
+    if (cancellation) cancellation->cancel();
+    send_json(resp, 200, {{"ok", true}, {"cancelled", cancellation != nullptr}});
+  });
+
+  app_.get("/api/http/workspace", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const auto parsed = nlohmann::json::parse(
+        store_.setting("http.workspace", R"({"environments":[],"activeEnvironmentId":"","collections":[]})"),
+        nullptr, false);
+    if (!parsed.is_object()) {
+      send_json(resp, 200, {{"ok", true},
+                            {"workspace", {{"environments", nlohmann::json::array()},
+                                           {"activeEnvironmentId", ""},
+                                           {"collections", nlohmann::json::array()}}}});
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}, {"workspace", parsed}});
+  });
+
+  app_.put("/api/http/workspace", [this](uvcpp::uvcpp_web_request& req,
+                                          uvcpp::uvcpp_web_response& resp,
+                                          uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    std::string error;
+    if (!validate_workspace(*body, &error)) {
+      send_error(resp, 400, error, "bad_request");
+      return;
+    }
+    if (!store_.set_setting("http.workspace", body->dump(), &error)) {
+      send_error(resp, 500, error, "workspace_save_failed");
+      return;
+    }
+    audit_event(store_, req, principal->user, "http.workspace", "", "");
+    send_json(resp, 200, {{"ok", true}, {"workspace", *body}});
+  });
+
+  app_.post("/api/http/download", [this](uvcpp::uvcpp_web_request& req,
+                                         uvcpp::uvcpp_web_response& resp,
+                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    HttpProbeInput input = http_input_field(*body);
+    if (input.url.empty()) {
+      send_error(resp, 400, "url is required", "bad_request");
+      return;
+    }
+    std::string body_error;
+    if (!decode_body(input, &input.body, &body_error)) {
+      send_error(resp, 400, body_error, "bad_request");
+      return;
+    }
+    if (!downloads_) {
+      send_error(resp, 503, "downloads are unavailable", "unavailable");
+      return;
+    }
+    std::string error;
+    const std::string id = downloads_->start(input, principal->user.id, &error);
+    if (id.empty()) {
+      send_error(resp, 400, error.empty() ? "could not start download" : error,
+                 "download_failed");
+      return;
+    }
+    DownloadSnapshot snapshot;
+    downloads_->snapshot(id, principal->user.id, principal->user.role == "admin", &snapshot);
+    send_json(resp, 200, {{"ok", true}, {"download", download_json(snapshot)}});
+  });
+
+  app_.get("/api/http/download/:id", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    DownloadSnapshot snapshot;
+    if (!id || !downloads_ ||
+        !downloads_->snapshot(*id, principal->user.id, principal->user.role == "admin",
+                              &snapshot)) {
+      send_error(resp, 404, "download not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}, {"download", download_json(snapshot)}});
+  });
+
+  app_.del("/api/http/download/:id", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !downloads_ ||
+        !downloads_->cancel(*id, principal->user.id, principal->user.role == "admin",
+                            &error)) {
+      send_error(resp, 404, error.empty() ? "download not found" : error, "not_found");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.post("/api/http/download/:id/resume",
+            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                   uvcpp::uvcpp_web_next) {
+              const auto principal = auth_.require_module(req, resp, "http", "debug");
+              if (!principal) return;
+              const std::string* id = req.param("id");
+              std::string error;
+              if (!id || !downloads_ ||
+                  !downloads_->resume(*id, principal->user.id,
+                                      principal->user.role == "admin", &error)) {
+                const bool missing = !id || !downloads_ || error == "download not found";
+                send_error(resp, missing ? 404 : 409,
+                           error.empty() ? "download not found" : error,
+                           missing ? "not_found" : "not_resumable");
+                return;
+              }
+              DownloadSnapshot snapshot;
+              downloads_->snapshot(*id, principal->user.id,
+                                   principal->user.role == "admin", &snapshot);
+              send_json(resp, 200, {{"ok", true}, {"download", download_json(snapshot)}});
+            });
+
+  // Public by unguessable token, like /preview/:id. Always an attachment with
+  // a generic content type: serving target HTML inline on the uvscope origin
+  // would let it run with the workbench's cookies.
+  app_.get("/download/:id", [this](uvcpp::uvcpp_web_request& req,
+                                   uvcpp::uvcpp_web_response& resp,
+                                   uvcpp::uvcpp_web_next) {
+    const std::string* id = req.param("id");
+    const auto file = id && downloads_ ? downloads_->file(*id) : std::nullopt;
+    if (!file) {
+      resp.status(404).body("download not found or not ready", "text/plain; charset=utf-8");
+      resp.end();
+      return;
+    }
+    // The staged file is complete; a resumed transfer may have last seen 206,
+    // but serving the whole file is a normal 200.
+    resp.status(200)
+        .set_header("content-type", "application/octet-stream")
+        .set_header("content-disposition",
+                    "attachment; filename=\"" + file->filename + "\"")
+        .set_header("cache-control", "no-store")
+        .set_header("x-content-type-options", "nosniff");
+    resp.send_file(file->path.string(), file->bytes);
+  });
+
+  app_.post("/api/tcp/probe", [this](uvcpp::uvcpp_web_request& req,
+                                     uvcpp::uvcpp_web_response& resp,
+                                     uvcpp::uvcpp_web_next next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    TcpProbeInput input;
+    input.host = string_field(*body, "host");
+    input.port = int_field(*body, "port", 0);
+    input.payload = string_field(*body, "payload");
+    input.encoding = string_field(*body, "encoding", "text");
+    input.connect_timeout_ms = int_field(*body, "connectTimeoutMs", 8000);
+    input.read_timeout_ms = int_field(*body, "readTimeoutMs", 3000);
+    input.proxy = proxy_field(*body);
+    if (input.host.empty() || input.port <= 0) {
+      send_error(resp, 400, "host and port are required", "bad_request");
+      return;
+    }
+    post_job(
+        [input] { return JobResult{200, run_tcp_probe(input)}; }, &resp, next,
+        [this, principal](JobResult& result) {
+          metrics_.tcp_probes.fetch_add(1);
+          add_history(*principal, "tcp",
+                      "TCP " + result.body.value("host", std::string()) + ":" +
+                          std::to_string(result.body.value("port", 0)),
+                      result.body);
+        });
+  });
+
+  app_.post("/api/udp/probe", [this](uvcpp::uvcpp_web_request& req,
+                                     uvcpp::uvcpp_web_response& resp,
+                                     uvcpp::uvcpp_web_next next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    UdpProbeInput input;
+    input.host = string_field(*body, "host");
+    input.port = int_field(*body, "port", 0);
+    input.payload = string_field(*body, "payload");
+    input.encoding = string_field(*body, "encoding", "text");
+    input.timeout_ms = int_field(*body, "timeoutMs", 3000);
+    input.proxy = proxy_field(*body);
+    if (input.host.empty() || input.port <= 0) {
+      send_error(resp, 400, "host and port are required", "bad_request");
+      return;
+    }
+    post_job(
+        [input] { return JobResult{200, run_udp_probe(input)}; }, &resp, next,
+        [this, principal](JobResult& result) {
+          metrics_.udp_probes.fetch_add(1);
+          add_history(*principal, "udp",
+                      "UDP " + result.body.value("host", std::string()) + ":" +
+                          std::to_string(result.body.value("port", 0)),
+                      result.body);
+        });
+  });
+
+  app_.post("/api/tcp/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                        uvcpp::uvcpp_web_response& resp,
+                                        uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!transport_ || !transport_->available()) {
+      send_error(resp, 503, "transport sessions are unavailable", "unavailable");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string host = string_field(*body, "host");
+    const int port = int_field(*body, "port", 0);
+    const int timeout_ms = int_field(*body, "connectTimeoutMs", 15000);
+    if (host.empty() || port <= 0 || port > 65535) {
+      send_error(resp, 400, "host and port are required", "bad_request");
+      return;
+    }
+    std::string error;
+    const auto result = transport_->create_tcp_session(host, port, timeout_ms,
+                                                       proxy_field(*body), &error);
+    if (!result.value("ok", false)) {
+      send_error(resp, 400, error.empty() ? "could not create session" : error,
+                 "session_failed");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/tcp/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!transport_ || !transport_->available()) {
+      send_error(resp, 503, "transport sessions are unavailable", "unavailable");
+      return;
+    }
+    send_json(resp, 200, transport_->tcp_sessions());
+  });
+
+  app_.get("/api/tcp/sessions/:id", [this](uvcpp::uvcpp_web_request& req,
+                                           uvcpp::uvcpp_web_response& resp,
+                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_ || !transport_->available()) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    const auto result = transport_->tcp_session(*id);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("session not found")),
+                 "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/tcp/sessions/:id/events", [this](uvcpp::uvcpp_web_request& req,
+                                                  uvcpp::uvcpp_web_response& resp,
+                                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_ || !transport_->available()) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) {
+      after = std::strtoull(value->c_str(), nullptr, 10);
+    }
+    int limit = 200;
+    if (const std::string* value = req.query("limit")) {
+      limit = std::atoi(value->c_str());
+    }
+    const auto result = transport_->tcp_session_events(*id, after, limit);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("session not found")),
+                 "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/tcp/sessions/:id/send", [this](uvcpp::uvcpp_web_request& req,
+                                                 uvcpp::uvcpp_web_response& resp,
+                                                 uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_ || !transport_->available()) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    std::string error;
+    if (!transport_->tcp_send(*id, string_field(*body, "payload"),
+                              string_field(*body, "encoding", "text"), &error)) {
+      send_error(resp, 400, error, "send_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.del("/api/tcp/sessions/:id", [this](uvcpp::uvcpp_web_request& req,
+                                           uvcpp::uvcpp_web_response& resp,
+                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_ || !transport_->available()) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    std::string error;
+    if (!transport_->tcp_close(*id, &error)) {
+      send_error(resp, error == "session not found" ? 404 : 400, error,
+                 error == "session not found" ? "not_found" : "close_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.get("/api/transport/listeners", [this](uvcpp::uvcpp_web_request& req,
+                                              uvcpp::uvcpp_web_response& resp,
+                                              uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!transport_ || !transport_->available()) {
+      send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+      return;
+    }
+    send_json(resp, 200, transport_->listeners());
+  });
+
+  app_.post("/api/transport/listeners", [this](uvcpp::uvcpp_web_request& req,
+                                               uvcpp::uvcpp_web_response& resp,
+                                               uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!transport_ || !transport_->available()) {
+      send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    ListenerConfig config;
+    config.id = make_id();
+    config.transport = lower(string_field(*body, "transport", "tcp"));
+    config.name = string_field(*body, "name");
+    config.host = string_field(*body, "host", "127.0.0.1");
+    config.port = int_field(*body, "port", 0);
+    config.auto_start = bool_field(*body, "autoStart", false);
+    config.isolated = bool_field(*body, "isolated", false);
+    config.created_at = now_iso8601();
+    if ((config.transport != "tcp" && config.transport != "udp") ||
+        config.host.empty() || config.port <= 0 || config.port > 65535) {
+      send_error(resp, 400, "transport, host and port are required", "bad_request");
+      return;
+    }
+    std::string error;
+    if (!transport_->add_listener(config, &error)) {
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!store_.save_listener(config, &error)) {
+      transport_->remove_listener(config.id, nullptr);
+      send_error(resp, 500, error, "persist_failed");
+      return;
+    }
+    const bool started = bool_field(*body, "start", true);
+    if (started) {
+      if (!transport_->start_listener(config.id, &error)) {
+        transport_->remove_listener(config.id, nullptr);
+        store_.delete_listener(config.id, nullptr);
+        send_error(resp, 400, error, "listener_failed");
+        return;
+      }
+    }
+    supervise_listener(config, started);
+    send_json(resp, 200, {{"ok", true}, {"listener", config.id}});
+  });
+
+  app_.post("/api/transport/listeners/:id/start", [this](uvcpp::uvcpp_web_request& req,
+                                                         uvcpp::uvcpp_web_response& resp,
+                                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !transport_ || !transport_->start_listener(*id, &error)) {
+      send_error(resp, 400, error.empty() ? "listener not found" : error, "listener_failed");
+      return;
+    }
+    if (supervisor_) supervisor_->set_desired(*id, true);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.post("/api/transport/listeners/:id/stop", [this](uvcpp::uvcpp_web_request& req,
+                                                        uvcpp::uvcpp_web_response& resp,
+                                                        uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !transport_ || !transport_->stop_listener(*id, &error)) {
+      send_error(resp, 400, error.empty() ? "listener not found" : error, "listener_failed");
+      return;
+    }
+    // Clear the desired state first so the watchdog does not start it again.
+    if (supervisor_) supervisor_->set_desired(*id, false);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.del("/api/transport/listeners/:id", [this](uvcpp::uvcpp_web_request& req,
+                                                  uvcpp::uvcpp_web_response& resp,
+                                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    // Unregister first: otherwise the watchdog can restart the runtime between
+    // remove and unregister.
+    if (id && supervisor_) supervisor_->unregister_service(*id);
+    if (!id || !transport_ || !transport_->remove_listener(*id, nullptr)) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    store_.delete_listener(*id, nullptr);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.get("/api/transport/listeners/:id", [this](uvcpp::uvcpp_web_request& req,
+                                                 uvcpp::uvcpp_web_response& resp,
+                                                 uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto result = transport_->listener(*id);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("listener not found")), "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/transport/listeners/:id/events", [this](uvcpp::uvcpp_web_request& req,
+                                                         uvcpp::uvcpp_web_response& resp,
+                                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) after = std::strtoull(value->c_str(), nullptr, 10);
+    int limit = 200;
+    if (const std::string* value = req.query("limit")) limit = std::atoi(value->c_str());
+    const auto result = transport_->listener_events(*id, after, limit);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("listener not found")), "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/transport/listeners/:id/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                                           uvcpp::uvcpp_web_response& resp,
+                                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto result = transport_->listener_sessions(*id);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("listener not found")), "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/transport/listeners/:id/sessions/:sid/events",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             const std::string* id = req.param("id");
+             const std::string* sid = req.param("sid");
+             if (!id || !sid || !transport_) {
+               send_error(resp, 404, "session not found", "not_found");
+               return;
+             }
+             std::uint64_t after = 0;
+             if (const std::string* value = req.query("after")) after = std::strtoull(value->c_str(), nullptr, 10);
+             int limit = 200;
+             if (const std::string* value = req.query("limit")) limit = std::atoi(value->c_str());
+             const auto result = transport_->listener_session_events(*id, *sid, after, limit);
+             if (!result.value("ok", false)) {
+               send_error(resp, 404, result.value("error", std::string("session not found")), "not_found");
+               return;
+             }
+             send_json(resp, 200, result);
+           });
+
+  app_.post("/api/transport/listeners/:id/send", [this](uvcpp::uvcpp_web_request& req,
+                                                        uvcpp::uvcpp_web_response& resp,
+                                                        uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !transport_) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    std::string error;
+    if (!transport_->listener_send(*id, string_field(*body, "sessionId"),
+                                   string_field(*body, "peerHost"),
+                                   int_field(*body, "peerPort", 0),
+                                   string_field(*body, "payload"),
+                                   string_field(*body, "encoding", "text"), &error)) {
+      send_error(resp, 400, error, "send_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.del("/api/transport/listeners/:id/sessions/:sid",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             const std::string* id = req.param("id");
+             const std::string* sid = req.param("sid");
+             std::string error;
+             if (!id || !sid || !transport_ ||
+                 !transport_->listener_close_session(*id, *sid, &error)) {
+               send_error(resp, 400, error.empty() ? "session not found" : error, "close_failed");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.post("/api/tls/inspect", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tls", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    std::string pem = string_field(*body, "pem");
+    if (string_field(*body, "encoding", "text") == "base64") {
+      const auto decoded = base64_decode(pem);
+      if (!decoded) {
+        send_error(resp, 400, "certificate is not valid base64", "invalid_certificate");
+        return;
+      }
+      pem = *decoded;
+    }
+    std::string error;
+    nlohmann::json info = inspect_certificate(pem, &error);
+    if (!info.is_object()) {
+      send_error(resp, 400, error.empty() ? "certificate parse failed" : error, "invalid_certificate");
+      return;
+    }
+    metrics_.tls_inspections.fetch_add(1);
+    add_history(*principal, "tls", "Certificate " + info.value("subject", std::string()), info);
+    info["ok"] = true;
+    send_json(resp, 200, info);
+  });
+
+  app_.post("/api/tls/probe", [this](uvcpp::uvcpp_web_request& req,
+                                     uvcpp::uvcpp_web_response& resp,
+                                     uvcpp::uvcpp_web_next next) {
+    const auto principal = auth_.require_module(req, resp, "tls", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    TlsProbeInput input;
+    input.url = string_field(*body, "url");
+    input.timeout_ms = int_field(*body, "timeoutMs", 10000);
+    input.insecure = bool_field(*body, "insecure", false);
+    if (input.url.empty()) {
+      send_error(resp, 400, "url is required", "bad_request");
+      return;
+    }
+    post_job(
+        [input] { return JobResult{200, run_tls_probe(input)}; }, &resp, next,
+        [this, principal](JobResult& result) {
+          metrics_.tls_inspections.fetch_add(1);
+          const std::string summary =
+              "Live " + result.body.value("host", std::string()) + ":" +
+              std::to_string(result.body.value("port", 0));
+          add_history(*principal, "tls", summary, result.body);
+        });
+  });
+
+  // Full-render preview: the SPA posts the captured HTML and receives a
+  // short-lived token. /preview/:id is served with its own CSP sandbox so the
+  // document runs scripts but stays on an opaque origin without uvscope
+  // cookies. It is a deliberate, per-preview opt-in.
+  app_.post("/api/preview", [this](uvcpp::uvcpp_web_request& req,
+                                   uvcpp::uvcpp_web_response& resp,
+                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string html = string_field(*body, "html");
+    const std::string base_url = string_field(*body, "baseUrl");
+    const std::string mode = lower(string_field(*body, "mode", "safe"));
+    if (mode != "safe" && mode != "scripts") {
+      send_error(resp, 400, "mode must be safe or scripts", "bad_request");
+      return;
+    }
+    if (html.empty()) {
+      send_error(resp, 400, "html is required", "bad_request");
+      return;
+    }
+    if (html.size() > PreviewStore::kMaxDocumentBytes) {
+      send_error(resp, 413, "preview document exceeds 8 MiB", "too_large");
+      return;
+    }
+    if (!base_url.empty() && !safe_preview_base(base_url)) {
+      send_error(resp, 400, "baseUrl must be an http(s) URL", "bad_request");
+      return;
+    }
+    const auto id = previews_.put(html, base_url, mode);
+    if (!id) {
+      send_error(resp, 413, "preview document exceeds 8 MiB", "too_large");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true},
+                          {"id", *id},
+                          {"url", "/preview/" + *id},
+                          {"expiresInSeconds", PreviewStore::kTtlSeconds}});
+  });
+
+  app_.del("/api/preview/:id", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "http", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id) previews_.remove(*id);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.get("/preview/:id", [this](uvcpp::uvcpp_web_request& req,
+                                  uvcpp::uvcpp_web_response& resp,
+                                  uvcpp::uvcpp_web_next) {
+    // Remote-resource variants (CSS, fonts, frames) live on /preview instead
+    // of srcdoc because a srcdoc document inherits the SPA's stricter CSP.
+    static const char* kSafeCsp =
+        "sandbox; default-src 'none'; script-src 'none'; connect-src 'none'; "
+        "style-src 'unsafe-inline' http: https:; "
+        "img-src http: https: data: blob:; media-src http: https: data: blob:; "
+        "font-src http: https: data:; "
+        "frame-src http: https: data: blob:; "
+        "object-src 'none'; base-uri http: https:; form-action 'none'; "
+        "frame-ancestors 'self'";
+    static const char* kScriptsCsp =
+        "sandbox allow-scripts; default-src 'none'; "
+        "script-src 'unsafe-inline' 'unsafe-eval' http: https: data: blob:; "
+        "style-src 'unsafe-inline' http: https:; "
+        "img-src http: https: data: blob:; media-src http: https: data: blob:; "
+        "font-src http: https: data:; connect-src http: https: ws: wss:; "
+        "frame-src http: https: data: blob:; worker-src blob: http: https:; "
+        "object-src 'none'; base-uri http: https:; form-action 'none'; "
+        "frame-ancestors 'self'";
+    const std::string* id = req.param("id");
+    const auto document = id ? previews_.get(*id) : std::nullopt;
+    const char* csp = document && document->mode == "scripts" ? kScriptsCsp : kSafeCsp;
+    resp.set_header("content-security-policy", csp)
+        .set_header("x-frame-options", "SAMEORIGIN")
+        .set_header("cache-control", "no-store")
+        .set_header("referrer-policy", "no-referrer");
+    if (!document) {
+      resp.status(404).body("preview not found or expired", "text/plain; charset=utf-8");
+      resp.end();
+      return;
+    }
+    resp.status(200).body(preview_document(document->html, document->base_url),
+                          "text/html; charset=utf-8");
+    resp.end();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// SOCKS5 servers
+// ---------------------------------------------------------------------------
+void Application::register_socks5_routes() {
+  app_.get("/api/socks5/servers", [this](uvcpp::uvcpp_web_request& req,
+                                         uvcpp::uvcpp_web_response& resp,
+                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!socks5_) {
+      send_error(resp, 503, "SOCKS5 runtime is unavailable", "unavailable");
+      return;
+    }
+    send_json(resp, 200, socks5_->servers());
+  });
+
+  app_.post("/api/socks5/servers", [this](uvcpp::uvcpp_web_request& req,
+                                          uvcpp::uvcpp_web_response& resp,
+                                          uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!socks5_) {
+      send_error(resp, 503, "SOCKS5 runtime is unavailable", "unavailable");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    Socks5ServerConfig config;
+    config.id = make_id();
+    config.name = string_field(*body, "name");
+    config.host = string_field(*body, "host", "127.0.0.1");
+    config.port = int_field(*body, "port", 0);
+    config.auto_start = bool_field(*body, "autoStart", false);
+    config.username = string_field(*body, "username");
+    config.isolated = bool_field(*body, "isolated", false);
+    const std::string password = string_field(*body, "password");
+    config.auth_required = !config.username.empty() || !password.empty();
+    if (config.host.empty() || config.port <= 0 || config.port > 65535) {
+      send_error(resp, 400, "host and port are required", "bad_request");
+      return;
+    }
+    if (config.auth_required && (config.username.empty() || password.empty())) {
+      send_error(resp, 400, "username and password are both required", "bad_request");
+      return;
+    }
+    if (config.auth_required) config.password_hash = password_hash(password);
+    config.created_at = now_iso8601();
+
+    std::string error;
+    if (!socks5_->add_server(config, &error)) {
+      send_error(resp, 400, error, "socks5_server_failed");
+      return;
+    }
+    if (!store_.save_socks5_server(config, &error)) {
+      socks5_->remove_server(config.id, nullptr);
+      send_error(resp, 500, error, "persist_failed");
+      return;
+    }
+    const bool started = bool_field(*body, "start", true);
+    if (started) {
+      if (!socks5_->start_server(config.id, &error)) {
+        socks5_->remove_server(config.id, nullptr);
+        store_.delete_socks5_server(config.id, nullptr);
+        send_error(resp, 400, error, "socks5_server_failed");
+        return;
+      }
+    }
+    supervise_socks5(config, started);
+    send_json(resp, 200, {{"ok", true}, {"server", config.id}});
+  });
+
+  app_.get("/api/socks5/servers/:id", [this](uvcpp::uvcpp_web_request& req,
+                                             uvcpp::uvcpp_web_response& resp,
+                                             uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !socks5_) {
+      send_error(resp, 404, "SOCKS5 server not found", "not_found");
+      return;
+    }
+    const auto result = socks5_->server(*id);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("SOCKS5 server not found")),
+                 "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/socks5/servers/:id/start", [this](uvcpp::uvcpp_web_request& req,
+                                                    uvcpp::uvcpp_web_response& resp,
+                                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !socks5_ || !socks5_->start_server(*id, &error)) {
+      send_error(resp, 400, error.empty() ? "SOCKS5 server not found" : error,
+                 "socks5_server_failed");
+      return;
+    }
+    if (supervisor_) supervisor_->set_desired(*id, true);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.post("/api/socks5/servers/:id/stop", [this](uvcpp::uvcpp_web_request& req,
+                                                   uvcpp::uvcpp_web_response& resp,
+                                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !socks5_ || !socks5_->stop_server(*id, &error)) {
+      send_error(resp, 400, error.empty() ? "SOCKS5 server not found" : error,
+                 "socks5_server_failed");
+      return;
+    }
+    if (supervisor_) supervisor_->set_desired(*id, false);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.del("/api/socks5/servers/:id", [this](uvcpp::uvcpp_web_request& req,
+                                             uvcpp::uvcpp_web_response& resp,
+                                             uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    // Unregister first so the watchdog cannot restart a deleted server.
+    if (id && supervisor_) supervisor_->unregister_service(*id);
+    if (!id || !socks5_ || !socks5_->remove_server(*id, nullptr)) {
+      send_error(resp, 404, "SOCKS5 server not found", "not_found");
+      return;
+    }
+    store_.delete_socks5_server(*id, nullptr);
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.get("/api/socks5/servers/:id/events", [this](uvcpp::uvcpp_web_request& req,
+                                                    uvcpp::uvcpp_web_response& resp,
+                                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !socks5_) {
+      send_error(resp, 404, "SOCKS5 server not found", "not_found");
+      return;
+    }
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) {
+      after = std::strtoull(value->c_str(), nullptr, 10);
+    }
+    int limit = 200;
+    if (const std::string* value = req.query("limit")) limit = std::atoi(value->c_str());
+    const auto result = socks5_->server_events(*id, after, limit);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("SOCKS5 server not found")),
+                 "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/socks5/servers/:id/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                                      uvcpp::uvcpp_web_response& resp,
+                                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !socks5_) {
+      send_error(resp, 404, "SOCKS5 server not found", "not_found");
+      return;
+    }
+    const auto result = socks5_->server_sessions(*id);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("SOCKS5 server not found")),
+                 "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Virtual terminals
+// ---------------------------------------------------------------------------
+void Application::register_terminal_routes() {
+  auto can_access = [this](const Principal& principal, const std::string& id) {
+    if (principal.user.role == "admin") return terminal_ && terminal_->session(id).value("ok", false);
+    std::int64_t owner = 0;
+    return terminal_ && terminal_->owner_of(id, &owner) && owner == principal.user.id;
+  };
+
+  app_.get("/api/terminal/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    if (!principal) return;
+    if (!terminal_ || !terminal_->available()) {
+      send_error(resp, 503, terminal_ ? terminal_->start_error() : "terminal is unavailable",
+                 "unavailable");
+      return;
+    }
+    const bool all = principal->user.role == "admin" && req.query("all") != nullptr;
+    send_json(resp, 200, terminal_->sessions(principal->user.id, all));
+  });
+
+  app_.post("/api/terminal/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                             uvcpp::uvcpp_web_response& resp,
+                                             uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    if (!principal) return;
+    if (!terminal_ || !terminal_->available()) {
+      send_error(resp, 503, terminal_ ? terminal_->start_error() : "terminal is unavailable",
+                 "unavailable");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    TerminalConfig config;
+    config.name = string_field(*body, "name");
+    config.shell = string_field(*body, "shell");
+    config.cwd = string_field(*body, "cwd");
+    config.cols = int_field(*body, "cols", 100);
+    config.rows = int_field(*body, "rows", 30);
+    config.isolated = bool_field(*body, "isolated", false);
+    std::string error;
+    auto result = terminal_->create(principal->user.id, principal->user.username, config, &error);
+    if (!result.is_object() || !result.value("ok", false)) {
+      send_error(resp, 400, error.empty() ? "could not create terminal" : error,
+                 "terminal_failed");
+      return;
+    }
+    const auto session = result.value("session", nlohmann::json::object());
+    if (session.value("isolated", false)) {
+      supervise_terminal(session.value("id", std::string()),
+                         session.value("name", std::string()));
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/terminal/sessions/:id", [this, can_access](uvcpp::uvcpp_web_request& req,
+                                                            uvcpp::uvcpp_web_response& resp,
+                                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !terminal_ || !can_access(*principal, *id)) {
+      send_error(resp, 404, "terminal not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, terminal_->session(*id));
+  });
+
+  app_.del("/api/terminal/sessions/:id", [this, can_access](uvcpp::uvcpp_web_request& req,
+                                                            uvcpp::uvcpp_web_response& resp,
+                                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !terminal_ || !can_access(*principal, *id)) {
+      send_error(resp, 404, "terminal not found", "not_found");
+      return;
+    }
+    // Unregister first: a supervised isolated terminal would otherwise be
+    // restarted by the watchdog between close and unregister.
+    if (supervisor_) supervisor_->unregister_service(*id);
+    std::string error;
+    if (!terminal_->close(*id, &error)) {
+      send_error(resp, 400, error, "terminal_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.post("/api/terminal/sessions/:id/input",
+            [this, can_access](uvcpp::uvcpp_web_request& req,
+                               uvcpp::uvcpp_web_response& resp,
+                               uvcpp::uvcpp_web_next) {
+              const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+              if (!principal) return;
+              const std::string* id = req.param("id");
+              if (!id || !terminal_ || !can_access(*principal, *id)) {
+                send_error(resp, 404, "terminal not found", "not_found");
+                return;
+              }
+              const auto body = parse_json(req, resp);
+              if (!body) return;
+              std::string data = string_field(*body, "data");
+              const std::string encoding = lower(string_field(*body, "encoding", "text"));
+              if (encoding == "hex") {
+                const auto decoded = hex_decode(data);
+                if (!decoded) {
+                  send_error(resp, 400, "data is not valid hex", "bad_request");
+                  return;
+                }
+                data = *decoded;
+              } else if (encoding == "base64") {
+                const auto decoded = base64_decode(data);
+                if (!decoded) {
+                  send_error(resp, 400, "data is not valid base64", "bad_request");
+                  return;
+                }
+                data = *decoded;
+              }
+              std::string error;
+              if (!terminal_->input(*id, data, &error)) {
+                send_error(resp, 400, error, "terminal_failed");
+                return;
+              }
+              send_json(resp, 200, {{"ok", true}});
+            });
+
+  app_.post("/api/terminal/sessions/:id/resize",
+            [this, can_access](uvcpp::uvcpp_web_request& req,
+                               uvcpp::uvcpp_web_response& resp,
+                               uvcpp::uvcpp_web_next) {
+              const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+              if (!principal) return;
+              const std::string* id = req.param("id");
+              if (!id || !terminal_ || !can_access(*principal, *id)) {
+                send_error(resp, 404, "terminal not found", "not_found");
+                return;
+              }
+              const auto body = parse_json(req, resp);
+              if (!body) return;
+              std::string error;
+              if (!terminal_->resize(*id, int_field(*body, "cols", 100),
+                                     int_field(*body, "rows", 30), &error)) {
+                send_error(resp, 400, error, "terminal_failed");
+                return;
+              }
+              send_json(resp, 200, {{"ok", true}});
+            });
+
+  app_.get("/api/terminal/sessions/:id/output",
+           [this, can_access](uvcpp::uvcpp_web_request& req,
+                              uvcpp::uvcpp_web_response& resp,
+                              uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+             if (!principal) return;
+             const std::string* id = req.param("id");
+             if (!id || !terminal_ || !can_access(*principal, *id)) {
+               send_error(resp, 404, "terminal not found", "not_found");
+               return;
+             }
+             std::uint64_t after = 0;
+             if (const std::string* value = req.query("after")) {
+               after = std::strtoull(value->c_str(), nullptr, 10);
+             }
+             int limit = 200;
+             if (const std::string* value = req.query("limit")) {
+               limit = std::atoi(value->c_str());
+             }
+             send_json(resp, 200, terminal_->output(*id, after, limit));
+           });
+
+
+  app_.get("/api/terminal/commands", [this](uvcpp::uvcpp_web_request& req,
+                                             uvcpp::uvcpp_web_response& resp,
+                                             uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    if (!principal) return;
+    std::string platform;
+    if (const std::string* value = req.query("platform")) platform = lower(*value);
+    std::string category;
+    if (const std::string* value = req.query("category")) category = *value;
+    std::string search;
+    if (const std::string* value = req.query("q")) search = *value;
+    const bool all = principal->user.role == "admin" && req.query("all") != nullptr;
+    nlohmann::json commands = nlohmann::json::array();
+    for (const auto& command : store_.terminal_commands(principal->user.id, platform,
+                                                        category, search, all)) {
+      commands.push_back(terminal_command_json(command));
+    }
+    send_json(resp, 200, {{"ok", true}, {"commands", commands}});
+  });
+
+  app_.post("/api/terminal/commands", [this](uvcpp::uvcpp_web_request& req,
+                                              uvcpp::uvcpp_web_response& resp,
+                                              uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    TerminalCommand command;
+    command.owner_id = principal->user.id;
+    command.category = "custom";
+    command.platform = "both";
+    apply_terminal_command(*body, &command);
+    std::string error;
+    if (!validate_terminal_command(command, &error) ||
+        !store_.add_terminal_command(command, &error)) {
+      send_error(resp, 400, error, "command_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}, {"command", terminal_command_json(command)}});
+  });
+
+  app_.patch("/api/terminal/commands/:id",
+             [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                    uvcpp::uvcpp_web_next) {
+               const auto principal =
+                   auth_.require_module(req, resp, "terminal", "terminal");
+               if (!principal) return;
+               const std::string* id = req.param("id");
+               if (!id) {
+                 send_error(resp, 400, "command id is required", "bad_request");
+                 return;
+               }
+               auto existing = store_.terminal_command(std::strtoll(id->c_str(), nullptr, 10));
+               if (!existing) {
+                 send_error(resp, 404, "command not found", "not_found");
+                 return;
+               }
+               const auto body = parse_json(req, resp);
+               if (!body) return;
+               apply_terminal_command(*body, &*existing);
+               std::string error;
+               if (!validate_terminal_command(*existing, &error) ||
+                   !store_.update_terminal_command(*existing, principal->user.id,
+                                                   principal->user.role == "admin", &error)) {
+                 send_error(resp, 400, error, "command_failed");
+                 return;
+               }
+               send_json(resp, 200, {{"ok", true},
+                                     {"command", terminal_command_json(*existing)}});
+             });
+
+  app_.del("/api/terminal/commands/:id",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+             if (!principal) return;
+             const std::string* id = req.param("id");
+             if (!id) {
+               send_error(resp, 400, "command id is required", "bad_request");
+               return;
+             }
+             std::string error;
+             if (!store_.delete_terminal_command(std::strtoll(id->c_str(), nullptr, 10),
+                                                 principal->user.id,
+                                                 principal->user.role == "admin", &error)) {
+               send_error(resp, 400, error, "command_failed");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.post("/api/terminal/commands/restore",
+            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                   uvcpp::uvcpp_web_next) {
+              const auto principal =
+                  auth_.require_module(req, resp, "terminal", "admin.settings");
+              if (!principal) return;
+              std::string error;
+              if (!store_.restore_terminal_commands(&error)) {
+                send_error(resp, 500, error, "command_failed");
+                return;
+              }
+              send_json(resp, 200, {{"ok", true}});
+            });
+
+  auto attach_terminal_ws = [this](uvcpp::uvcpp_web_ws_request& ws, auto* conn) {
+                   using WsConnection = std::remove_pointer_t<decltype(conn)>;
+                   if (conn == nullptr) return;
+                   auto principal = auth_.current(ws.request());
+                   if (!principal || !role_can(principal->user.role, "terminal") ||
+                       !store_.module_enabled("terminal") || !terminal_ ||
+                       !terminal_->available()) {
+                     conn->close(uvcpp::ws_close_code::POLICY_VIOLATION,
+                                 "terminal is unavailable");
+                     return;
+                   }
+                   const std::string* id = ws.param("id");
+                   if (id == nullptr) {
+                     conn->close(uvcpp::ws_close_code::PROTOCOL_ERROR,
+                                 "terminal id is required");
+                     return;
+                   }
+                   if (principal->user.role != "admin") {
+                     std::int64_t owner = 0;
+                     if (!terminal_->owner_of(*id, &owner) || owner != principal->user.id) {
+                       conn->close(uvcpp::ws_close_code::POLICY_VIOLATION,
+                                   "terminal does not belong to this user");
+                       return;
+                     }
+                   } else if (!terminal_->session(*id).value("ok", false)) {
+                     conn->close(uvcpp::ws_close_code::POLICY_VIOLATION,
+                                 "terminal not found");
+                     return;
+                   }
+                   // WebSocket is not covered by the same-origin policy; reject
+                   // cross-site upgrades explicitly.
+                   const std::string origin = ws.header("origin");
+                   if (!origin.empty()) {
+                     const std::size_t scheme = origin.find("://");
+                     const std::string authority =
+                         scheme == std::string::npos ? origin : origin.substr(scheme + 3);
+                     if (authority != ws.header("host")) {
+                       conn->close(uvcpp::ws_close_code::POLICY_VIOLATION,
+                                   "origin mismatch");
+                       return;
+                     }
+                   }
+
+                   auto* attachment = new TerminalWsAttachment<WsConnection>();
+                   attachment->manager = terminal_.get();
+                   attachment->id = *id;
+                   attachment->conn = conn;
+                   auto* timer = new uv_timer_t();
+                   timer->data = attachment;
+                   attachment->timer = timer;
+                   uvcpp::uvcpp_loop* loop = app_.loop();
+                   if (loop == nullptr ||
+                       uv_timer_init(reinterpret_cast<uv_loop_t*>(loop->get_handle()),
+                                     timer) != 0) {
+                     delete timer;
+                     delete attachment;
+                     conn->close(uvcpp::ws_close_code::INTERNAL_ERROR,
+                                 "cannot start terminal stream");
+                     return;
+                   }
+
+                   conn->on_text([attachment](const std::string& text) {
+                     if (attachment->conn == nullptr) return;
+                     auto message = nlohmann::json::parse(text, nullptr, false);
+                     if (!message.is_object()) {
+                       std::string error;
+                       attachment->manager->input(attachment->id, text, &error);
+                       return;
+                     }
+                     const std::string type = message.value("type", std::string());
+                     if (type == "input") {
+                       std::string data = message.value("data", std::string());
+                       const std::string encoding =
+                           lower(message.value("encoding", std::string("text")));
+                       if (encoding == "hex") {
+                         const auto decoded = hex_decode(data);
+                         if (!decoded) return;
+                         data = *decoded;
+                       } else if (encoding == "base64") {
+                         const auto decoded = base64_decode(data);
+                         if (!decoded) return;
+                         data = *decoded;
+                       }
+                       std::string error;
+                       if (!attachment->manager->input(attachment->id, data, &error)) {
+                         nlohmann::json reply = {{"type", "error"}, {"error", error}};
+                         const std::string payload = reply.dump();
+                         attachment->conn->send_text(payload.data(), payload.size());
+                       }
+                     } else if (type == "resize") {
+                       attachment->manager->resize(
+                           attachment->id, message.value("cols", 100),
+                           message.value("rows", 30), nullptr);
+                     } else if (type == "ping") {
+                       static const std::string pong = R"({"type":"pong"})";
+                       attachment->conn->send_text(pong.data(), pong.size());
+                     }
+                   });
+                   conn->on_binary([attachment](const std::uint8_t* data, std::size_t len) {
+                     if (attachment->conn == nullptr || data == nullptr) return;
+                     attachment->manager->input(
+                         attachment->id,
+                         std::string(reinterpret_cast<const char*>(data), len), nullptr);
+                   });
+                   auto cleanup = [attachment](uvcpp::ws_close_code, const std::string&) {
+                     if (attachment->timer != nullptr) {
+                       terminal_ws_cleanup<WsConnection>(attachment->timer);
+                     }
+                   };
+                   conn->on_close(cleanup);
+                   conn->on_error([attachment](int, const std::string&) {
+                     if (attachment->timer != nullptr) {
+                       terminal_ws_cleanup<WsConnection>(attachment->timer);
+                     }
+                   });
+                   uv_timer_start(timer, terminal_ws_tick<WsConnection>, 25, 25);
+                   terminal_->redraw(*id, nullptr);
+                   const std::string hello = R"({"type":"attached","id":")" + *id + "\"}";
+                   conn->send_text(hello.data(), hello.size());
+                 };
+
+  app_.websocket("/api/terminal/ws/:id",
+                 [attach_terminal_ws](uvcpp::uvcpp_web_ws_request& ws) {
+                   attach_terminal_ws(ws, ws.connection());
+                 });
+  app_.websocket_connect(
+      "/api/terminal/ws/:id",
+      [attach_terminal_ws](uvcpp::uvcpp_web_ws_request& ws,
+                           uvcpp::uvcpp_web_ws_session& session) {
+        attach_terminal_ws(ws, &session);
+      });
+}
+
+// ---------------------------------------------------------------------------
+// Backend WebSocket sessions
+// ---------------------------------------------------------------------------
+void Application::register_ws_routes() {
+  auto can_access = [](const WsManager* manager, const std::string& id,
+                       const Principal& principal) {
+    std::int64_t owner = 0;
+    if (manager == nullptr || !manager->owner_of(id, &owner)) return false;
+    return principal.user.role == "admin" || owner == principal.user.id;
+  };
+
+  app_.post("/api/ws/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    WsConnectInput input;
+    input.url = string_field(*body, "url");
+    input.subprotocol = string_field(*body, "subprotocol");
+    input.insecure = bool_field(*body, "insecure", false);
+    input.timeout_ms = int_field(*body, "timeoutMs", 15000);
+    input.proxy = proxy_field(*body);
+    for (const auto& header : header_fields(*body)) {
+      input.headers.emplace_back(header.name, header.value);
+    }
+    if (input.url.empty()) {
+      send_error(resp, 400, "url is required", "bad_request");
+      return;
+    }
+    if (!ws_) {
+      send_error(resp, 503, "WebSocket sessions are unavailable", "unavailable");
+      return;
+    }
+    std::string error;
+    const std::string id =
+        ws_->create(principal->user.id, principal->user.username, input, &error);
+    if (id.empty()) {
+      send_error(resp, 400, error.empty() ? "could not open WebSocket" : error,
+                 "ws_failed");
+      return;
+    }
+    nlohmann::json snapshot;
+    ws_->session(id, principal->user.id, principal->user.role == "admin", &snapshot);
+    send_json(resp, 200, snapshot);
+  });
+
+  app_.get("/api/ws/sessions", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    if (!ws_) {
+      send_error(resp, 503, "WebSocket sessions are unavailable", "unavailable");
+      return;
+    }
+    const bool all = principal->user.role == "admin" && req.query("all") != nullptr;
+    send_json(resp, 200, ws_->sessions(principal->user.id, all));
+  });
+
+  app_.get("/api/ws/sessions/:id", [this, can_access](uvcpp::uvcpp_web_request& req,
+                                                       uvcpp::uvcpp_web_response& resp,
+                                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !can_access(ws_.get(), *id, *principal)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    nlohmann::json snapshot;
+    if (!ws_->session(*id, principal->user.id, principal->user.role == "admin",
+                      &snapshot)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, snapshot);
+  });
+
+  app_.get("/api/ws/sessions/:id/events", [this, can_access](
+                                              uvcpp::uvcpp_web_request& req,
+                                              uvcpp::uvcpp_web_response& resp,
+                                              uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !can_access(ws_.get(), *id, *principal)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) {
+      after = std::strtoull(value->c_str(), nullptr, 10);
+    }
+    std::size_t limit = 200;
+    if (const std::string* value = req.query("limit")) {
+      const int parsed = std::atoi(value->c_str());
+      if (parsed > 0) limit = static_cast<std::size_t>(parsed);
+    }
+    nlohmann::json result;
+    if (!ws_->events(*id, principal->user.id, principal->user.role == "admin",
+                     after, limit, &result)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/ws/sessions/:id/send", [this, can_access](
+                                             uvcpp::uvcpp_web_request& req,
+                                             uvcpp::uvcpp_web_response& resp,
+                                             uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !can_access(ws_.get(), *id, *principal)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string type = lower(string_field(*body, "type", "text"));
+    const std::string encoding = lower(string_field(*body, "encoding", "text"));
+    std::string payload = string_field(*body, "payload");
+    if (encoding == "hex") {
+      const auto decoded = hex_decode(payload);
+      if (!decoded) {
+        send_error(resp, 400, "payload is not valid hex", "bad_request");
+        return;
+      }
+      payload = *decoded;
+    } else if (encoding == "base64") {
+      const auto decoded = base64_decode(payload);
+      if (!decoded) {
+        send_error(resp, 400, "payload is not valid base64", "bad_request");
+        return;
+      }
+      payload = *decoded;
+    }
+    std::string error;
+    if (!ws_->send(*id, principal->user.id, principal->user.role == "admin", type,
+                   payload, &error)) {
+      send_error(resp, 400, error, "ws_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.post("/api/ws/sessions/:id/close", [this, can_access](
+                                              uvcpp::uvcpp_web_request& req,
+                                              uvcpp::uvcpp_web_response& resp,
+                                              uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !can_access(ws_.get(), *id, *principal)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const int code = int_field(*body, "code", 1000);
+    const std::string reason = string_field(*body, "reason");
+    std::string error;
+    if (!ws_->close(*id, principal->user.id, principal->user.role == "admin", code,
+                    reason, &error)) {
+      send_error(resp, 400, error, "ws_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.del("/api/ws/sessions/:id", [this, can_access](uvcpp::uvcpp_web_request& req,
+                                                      uvcpp::uvcpp_web_response& resp,
+                                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "websocket", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !can_access(ws_.get(), *id, *principal)) {
+      send_error(resp, 404, "session not found", "not_found");
+      return;
+    }
+    std::string error;
+    if (!ws_->remove(*id, principal->user.id, principal->user.role == "admin",
+                     &error)) {
+      send_error(resp, 400, error, "ws_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+}
+
+// ---------------------------------------------------------------------------
+// QUIC (experimental)
+// ---------------------------------------------------------------------------
+void Application::register_quic_routes() {
+  app_.post("/api/quic/probe", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    QuicProbeInput input;
+    input.host = string_field(*body, "host");
+    input.port = int_field(*body, "port", 443);
+    input.alpn = string_field(*body, "alpn", "h3");
+    input.payload = string_field(*body, "payload");
+    input.encoding = lower(string_field(*body, "encoding", "text"));
+    input.timeout_ms = int_field(*body, "timeoutMs", 10000);
+    input.verify = bool_field(*body, "verify", false);
+    if (input.encoding == "hex") {
+      const auto decoded = hex_decode(input.payload);
+      if (!decoded) {
+        send_error(resp, 400, "payload is not valid hex", "bad_request");
+        return;
+      }
+      input.payload = *decoded;
+    }
+    if (input.host.empty() || input.port <= 0) {
+      send_error(resp, 400, "host and port are required", "bad_request");
+      return;
+    }
+    if (!quic_) {
+      send_error(resp, 503, "QUIC is unavailable", "unavailable");
+      return;
+    }
+    post_job([this, input] { return JobResult{200, quic_->probe(input)}; }, &resp,
+             next);
+  });
+
+  app_.get("/api/quic/servers", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!quic_) {
+      send_json(resp, 200, {{"ok", true},
+                            {"servers", nlohmann::json::array()},
+                            {"available", false},
+                            {"reason", QuicManager::unavailable_reason()}});
+      return;
+    }
+    nlohmann::json out = quic_->servers();
+    out["available"] = QuicManager::compiled();
+    out["reason"] = QuicManager::compiled() ? "" : QuicManager::unavailable_reason();
+    send_json(resp, 200, out);
+  });
+
+  app_.post("/api/quic/servers", [this](uvcpp::uvcpp_web_request& req,
+                                        uvcpp::uvcpp_web_response& resp,
+                                        uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    QuicServerConfig config;
+    config.name = string_field(*body, "name");
+    config.host = string_field(*body, "host", "127.0.0.1");
+    config.port = int_field(*body, "port", 4433);
+    config.alpn = string_field(*body, "alpn", "h3");
+    config.cert_path = string_field(*body, "certPath");
+    config.key_path = string_field(*body, "keyPath");
+    config.echo = bool_field(*body, "echo", true);
+    config.auto_start = bool_field(*body, "start", false);
+    if (config.port < 1 || config.port > 65535) {
+      send_error(resp, 400, "port must be between 1 and 65535", "bad_request");
+      return;
+    }
+    if (!quic_) {
+      send_error(resp, 503, QuicManager::unavailable_reason(), "unsupported");
+      return;
+    }
+    std::string error;
+    const auto created = quic_->add_server(config, &error);
+    if (created.is_null()) {
+      send_error(resp, 400, error.empty() ? "could not create QUIC server" : error,
+                 "unsupported");
+      return;
+    }
+    const std::string id = created.value("id", std::string());
+    nlohmann::json out = quic_->servers();
+    if (config.auto_start && !quic_->start_server(id, &error)) {
+      out["warning"] = error;
+    }
+    send_json(resp, 200, out);
+  });
+
+  app_.post("/api/quic/servers/:id/start", [this](uvcpp::uvcpp_web_request& req,
+                                                   uvcpp::uvcpp_web_response& resp,
+                                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !quic_ || !quic_->start_server(*id, &error)) {
+      send_error(resp, 400, error.empty() ? "could not start QUIC server" : error,
+                 "quic_failed");
+      return;
+    }
+    send_json(resp, 200, quic_->servers());
+  });
+
+  app_.post("/api/quic/servers/:id/stop", [this](uvcpp::uvcpp_web_request& req,
+                                                  uvcpp::uvcpp_web_response& resp,
+                                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !quic_ || !quic_->stop_server(*id, &error)) {
+      send_error(resp, 400, error.empty() ? "could not stop QUIC server" : error,
+                 "quic_failed");
+      return;
+    }
+    send_json(resp, 200, quic_->servers());
+  });
+
+  app_.del("/api/quic/servers/:id", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::string error;
+    if (!id || !quic_ || !quic_->remove_server(*id, &error)) {
+      send_error(resp, 404, error.empty() ? "QUIC server not found" : error, "not_found");
+      return;
+    }
+    send_json(resp, 200, quic_->servers());
+  });
+
+  app_.get("/api/quic/servers/:id/events", [this](uvcpp::uvcpp_web_request& req,
+                                                   uvcpp::uvcpp_web_response& resp,
+                                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) {
+      after = std::strtoull(value->c_str(), nullptr, 10);
+    }
+    int limit = 200;
+    if (const std::string* value = req.query("limit")) {
+      limit = std::atoi(value->c_str());
+    }
+    if (!id || !quic_) {
+      send_error(resp, 404, "QUIC server not found", "not_found");
+      return;
+    }
+    nlohmann::json out = quic_->server_events(*id, after, limit);
+    if (out.is_null()) {
+      send_error(resp, 404, "QUIC server not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, out);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Managed certificates
+// ---------------------------------------------------------------------------
+void Application::register_certificate_routes() {
+  app_.get("/api/tls/certificates", [this](uvcpp::uvcpp_web_request& req,
+                                           uvcpp::uvcpp_web_response& resp,
+                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tls", "debug");
+    if (!principal) return;
+    if (!certificates_) {
+      send_error(resp, 503, "certificate store is unavailable", "unavailable");
+      return;
+    }
+    send_json(resp, 200, certificates_->list());
+  });
+
+  app_.post("/api/tls/certificates/generate",
+            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                   uvcpp::uvcpp_web_next) {
+              const auto principal =
+                  auth_.require_module(req, resp, "tls", "admin.settings");
+              if (!principal) return;
+              if (!certificates_) {
+                send_error(resp, 503, "certificate store is unavailable", "unavailable");
+                return;
+              }
+              const auto body = parse_json(req, resp);
+              if (!body) return;
+              GenerateCertificateInput input;
+              input.name = string_field(*body, "name");
+              input.common_name = string_field(*body, "commonName");
+              input.days = int_field(*body, "days", 365);
+              input.key_type = lower(string_field(*body, "keyType", "rsa"));
+              input.key_bits = int_field(*body, "keyBits", 2048);
+              if (body->contains("sans")) {
+                if ((*body)["sans"].is_array()) {
+                  for (const auto& item : (*body)["sans"]) {
+                    if (item.is_string()) input.sans.push_back(item.get<std::string>());
+                  }
+                } else if ((*body)["sans"].is_string()) {
+                  std::string text = (*body)["sans"].get<std::string>();
+                  std::replace(text.begin(), text.end(), '\n', ',');
+                  std::string current;
+                  for (char c : text) {
+                    if (c == ',') {
+                      if (!trim(current).empty()) input.sans.push_back(trim(current));
+                      current.clear();
+                    } else {
+                      current.push_back(c);
+                    }
+                  }
+                  if (!trim(current).empty()) input.sans.push_back(trim(current));
+                }
+              }
+              const std::string signed_by =
+                  lower(string_field(*body, "signedBy", "self"));
+              if (!signed_by.empty() && signed_by != "self" && signed_by != "ca") {
+                send_error(resp, 400, "signedBy must be self or ca", "bad_request");
+                return;
+              }
+              std::string error;
+              nlohmann::json result;
+              if (signed_by == "ca") {
+                if (!certificates_->ca_exists()) {
+                  send_error(resp, 409, "local CA is not configured", "ca_missing");
+                  return;
+                }
+                if (certificates_->ca_status().value("expired", false)) {
+                  send_error(resp, 409, "local CA has expired", "ca_expired");
+                  return;
+                }
+                result = certificates_->issue(input, &error);
+              } else {
+                result = certificates_->generate(input, &error);
+              }
+              if (!result.is_object()) {
+                send_error(resp, 400, error.empty() ? "could not generate certificate" : error,
+                           "certificate_failed");
+                return;
+              }
+              send_json(resp, 200, result);
+            });
+
+  app_.get("/api/tls/ca", [this](uvcpp::uvcpp_web_request& req,
+                                 uvcpp::uvcpp_web_response& resp,
+                                 uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tls", "debug");
+    if (!principal) return;
+    if (!certificates_) {
+      send_error(resp, 503, "certificate store is unavailable", "unavailable");
+      return;
+    }
+    send_json(resp, 200, certificates_->ca_status());
+  });
+
+  app_.post("/api/tls/ca", [this](uvcpp::uvcpp_web_request& req,
+                                  uvcpp::uvcpp_web_response& resp,
+                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tls", "admin.settings");
+    if (!principal) return;
+    if (!certificates_) {
+      send_error(resp, 503, "certificate store is unavailable", "unavailable");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string common_name =
+        string_field(*body, "commonName", "uvscope Local CA");
+    const int days = int_field(*body, "days", 3650);
+    std::string error;
+    auto result = certificates_->create_ca(common_name, days, &error);
+    if (!result.is_object()) {
+      const bool exists = error == "local CA already exists";
+      send_error(resp, exists ? 409 : 400,
+                 error.empty() ? "could not create the local CA" : error,
+                 exists ? "ca_exists" : "ca_failed");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/tls/ca/cert",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tls", "debug");
+             if (!principal) return;
+             const auto path = certificates_ ? certificates_->ca_cert_path() : std::nullopt;
+             const std::string pem = path ? read_file(*path, 4 * 1024 * 1024)
+                                          : std::string();
+             if (pem.empty()) {
+               send_error(resp, 404, "local CA is not configured", "ca_missing");
+               return;
+             }
+             resp.status(200)
+                 .set_header("cache-control", "no-store")
+                 .set_header("content-type", "application/x-pem-file")
+                 .set_header("content-disposition",
+                             "attachment; filename=\"uvscope-local-ca.pem\"")
+                 .body(pem);
+             resp.end();
+           });
+
+  app_.post("/api/tls/certificates/:id/renew",
+            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                   uvcpp::uvcpp_web_next) {
+              const auto principal =
+                  auth_.require_module(req, resp, "tls", "admin.settings");
+              if (!principal) return;
+              const std::string* id = req.param("id");
+              if (!id || !certificates_) {
+                send_error(resp, 404, "certificate not found", "not_found");
+                return;
+              }
+              const auto body = parse_json(req, resp);
+              if (!body) return;
+              const int days = int_field(*body, "days", 365);
+              std::string error;
+              auto result = certificates_->renew(*id, days, &error);
+              if (!result.is_object()) {
+                std::string code = "renew_failed";
+                int status = 400;
+                if (error == "certificate not found") {
+                  status = 404;
+                  code = "not_found";
+                } else if (error == "imported certificates cannot be renewed") {
+                  status = 409;
+                  code = "not_renewable";
+                } else if (error == "local CA is not configured" ||
+                           error == "local CA has expired") {
+                  status = 409;
+                  code = error == "local CA has expired" ? "ca_expired" : "ca_missing";
+                }
+                send_error(resp, status,
+                           error.empty() ? "could not renew the certificate" : error, code);
+                return;
+              }
+              send_json(resp, 200, result);
+            });
+
+  app_.post("/api/tls/certificates/import",
+            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                   uvcpp::uvcpp_web_next) {
+              const auto principal =
+                  auth_.require_module(req, resp, "tls", "admin.settings");
+              if (!principal) return;
+              if (!certificates_) {
+                send_error(resp, 503, "certificate store is unavailable", "unavailable");
+                return;
+              }
+              const auto body = parse_json(req, resp);
+              if (!body) return;
+              ImportCertificateInput input;
+              input.name = string_field(*body, "name");
+              input.cert_pem = string_field(*body, "certPem");
+              input.key_pem = string_field(*body, "keyPem");
+              input.password = string_field(*body, "password");
+              std::string error;
+              auto result = certificates_->import(input, &error);
+              if (!result.is_object()) {
+                send_error(resp, 400, error.empty() ? "could not import certificate" : error,
+                           "certificate_failed");
+                return;
+              }
+              send_json(resp, 200, result);
+            });
+
+  app_.get("/api/tls/certificates/:id", [this](uvcpp::uvcpp_web_request& req,
+                                               uvcpp::uvcpp_web_response& resp,
+                                               uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tls", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !certificates_) {
+      send_error(resp, 404, "certificate not found", "not_found");
+      return;
+    }
+    const auto result = certificates_->get(*id);
+    if (!result.value("ok", false)) {
+      send_error(resp, 404, result.value("error", std::string("certificate not found")),
+                 "not_found");
+      return;
+    }
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/tls/certificates/:id/cert",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tls", "debug");
+             if (!principal) return;
+             const std::string* id = req.param("id");
+             const auto path = id && certificates_ ? certificates_->cert_path(*id)
+                                                   : std::nullopt;
+             const std::string pem = path ? read_file(*path, 4 * 1024 * 1024) : std::string();
+             if (pem.empty()) {
+               send_error(resp, 404, "certificate not found", "not_found");
+               return;
+             }
+             resp.status(200)
+                 .set_header("cache-control", "no-store")
+                 .set_header("content-type", "application/x-pem-file")
+                 .set_header("content-disposition",
+                             "attachment; filename=\"" + (id ? *id : std::string("cert")) +
+                                 "-cert.pem\"")
+                 .body(pem);
+             resp.end();
+           });
+
+  app_.del("/api/tls/certificates/:id",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal =
+                 auth_.require_module(req, resp, "tls", "admin.settings");
+             if (!principal) return;
+             const std::string* id = req.param("id");
+             if (!id || !certificates_) {
+               send_error(resp, 404, "certificate not found", "not_found");
+               return;
+             }
+             const auto cert_path = certificates_->cert_path(*id);
+             const auto key_path = certificates_->key_path(*id);
+             for (const auto& proxy : store_.proxies()) {
+               if ((cert_path && proxy.cert_path == *cert_path) ||
+                   (key_path && proxy.key_path == *key_path)) {
+                 send_error(resp, 409,
+                            "certificate is used by reverse proxy: " + proxy.name,
+                            "certificate_in_use");
+                 return;
+               }
+             }
+             std::string error;
+             if (!certificates_->remove(*id, &error)) {
+               send_error(resp, 404, error, "not_found");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+}
+
+// ---------------------------------------------------------------------------
+// Reverse proxies
+// ---------------------------------------------------------------------------
+nlohmann::json Application::proxy_view() const {
+  nlohmann::json runtime = proxies_ ? proxies_->snapshot() : nlohmann::json::array();
+  std::map<std::string, nlohmann::json> by_id;
+  for (const auto& item : runtime) by_id[item.value("id", std::string())] = item;
+  nlohmann::json out = nlohmann::json::array();
+  for (const auto& config : store_.proxies()) {
+    nlohmann::json item = {{"id", config.id},
+                           {"name", config.name},
+                           {"listenHost", config.listen_host},
+                           {"listenPort", config.listen_port},
+                           {"target", config.target},
+                           {"upstreams", proxy_upstreams_json(config.upstreams)},
+                           {"retries", config.retries},
+                           {"connectTimeoutMs", config.connect_timeout_ms},
+                           {"requestTimeoutMs", config.request_timeout_ms},
+                           {"workers", config.workers},
+                           {"breakerThreshold", config.breaker_threshold},
+                           {"breakerCooldownMs", config.breaker_cooldown_ms},
+                           {"isolated", config.isolated},
+                           {"configVersion", 0},
+                           {"autoStart", config.auto_start},
+                           {"tls", config.tls},
+                           {"certConfigured", !config.cert_path.empty()},
+                           {"certPath", config.cert_path},
+                           {"keyPath", config.key_path},
+                           {"rules", proxy_rules_json(config.rules)},
+                           {"running", false},
+                           {"requests", 0},
+                           {"errors", 0},
+                           {"lastError", ""}};
+    if (by_id.count(config.id)) item.update(by_id[config.id]);
+    out.push_back(item);
+  }
+  return out;
+}
+
+void Application::register_proxy_routes() {
+  app_.get("/api/proxies", [this](uvcpp::uvcpp_web_request& req,
+                                  uvcpp::uvcpp_web_response& resp,
+                                  uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    send_json(resp, 200, {{"ok", true}, {"proxies", proxy_view()}});
+  });
+
+  app_.post("/api/proxies", [this](uvcpp::uvcpp_web_request& req,
+                                   uvcpp::uvcpp_web_response& resp,
+                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "proxy", "debug");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    ProxyConfig config;
+    config.id = string_field(*body, "id");
+    if (config.id.empty()) config.id = make_id();
+    config.name = string_field(*body, "name");
+    config.listen_host = string_field(*body, "listenHost", "127.0.0.1");
+    config.listen_port = int_field(*body, "listenPort", 0);
+    config.target = string_field(*body, "target");
+    config.auto_start = bool_field(*body, "autoStart", false);
+    config.tls = bool_field(*body, "tls", false);
+    config.cert_path = string_field(*body, "certPath");
+    config.key_path = string_field(*body, "keyPath");
+    const auto existing = store_.proxy(config.id);
+    if (body->contains("upstreams")) {
+      if (!(*body)["upstreams"].is_array()) {
+        send_error(resp, 400, "upstreams must be an array", "bad_request");
+        return;
+      }
+      std::size_t index = 0;
+      for (const auto& item : (*body)["upstreams"]) {
+        ++index;
+        if (!item.is_object()) {
+          send_error(resp, 400, "upstream " + std::to_string(index) + " must be an object",
+                     "bad_request");
+          return;
+        }
+        ProxyUpstream upstream;
+        upstream.url = trim(string_field(item, "url"));
+        upstream.weight = int_field(item, "weight", 1);
+        const ParsedUrl parsed = parse_url(upstream.url);
+        if (!parsed.valid || (parsed.scheme != "http" && parsed.scheme != "https")) {
+          send_error(resp, 400,
+                     "upstream " + std::to_string(index) +
+                         " must be a valid http:// or https:// URL",
+                     "bad_request");
+          return;
+        }
+        if (upstream.weight < 1 || upstream.weight > 1000) {
+          send_error(resp, 400,
+                     "upstream " + std::to_string(index) + " weight must be 1-1000",
+                     "bad_request");
+          return;
+        }
+        if (config.upstreams.size() >= 16) {
+          send_error(resp, 400, "at most 16 upstreams are allowed", "bad_request");
+          return;
+        }
+        config.upstreams.push_back(std::move(upstream));
+      }
+    } else if (existing) {
+      config.upstreams = existing->upstreams;
+    }
+    config.retries = body->contains("retries") ? int_field(*body, "retries", 0)
+                                               : (existing ? existing->retries : 0);
+    if (config.retries < 0 || config.retries > 3) {
+      send_error(resp, 400, "retries must be between 0 and 3", "bad_request");
+      return;
+    }
+    config.connect_timeout_ms =
+        body->contains("connectTimeoutMs")
+            ? int_field(*body, "connectTimeoutMs", 15000)
+            : (existing ? existing->connect_timeout_ms : 15000);
+    if (config.connect_timeout_ms < 100 || config.connect_timeout_ms > 120000) {
+      send_error(resp, 400, "connectTimeoutMs must be between 100 and 120000", "bad_request");
+      return;
+    }
+    config.request_timeout_ms =
+        body->contains("requestTimeoutMs")
+            ? int_field(*body, "requestTimeoutMs", 30000)
+            : (existing ? existing->request_timeout_ms : 30000);
+    if (config.request_timeout_ms < 100 || config.request_timeout_ms > 300000) {
+      send_error(resp, 400, "requestTimeoutMs must be between 100 and 300000", "bad_request");
+      return;
+    }
+    config.workers = body->contains("workers") ? int_field(*body, "workers", 4)
+                                               : (existing ? existing->workers : 4);
+    if (config.workers < 1 || config.workers > 16) {
+      send_error(resp, 400, "workers must be between 1 and 16", "bad_request");
+      return;
+    }
+    config.breaker_threshold =
+        body->contains("breakerThreshold")
+            ? int_field(*body, "breakerThreshold", 5)
+            : (existing ? existing->breaker_threshold : 5);
+    if (config.breaker_threshold < 0 || config.breaker_threshold > 100) {
+      send_error(resp, 400, "breakerThreshold must be between 0 and 100", "bad_request");
+      return;
+    }
+    config.breaker_cooldown_ms =
+        body->contains("breakerCooldownMs")
+            ? int_field(*body, "breakerCooldownMs", 30000)
+            : (existing ? existing->breaker_cooldown_ms : 30000);
+    if (config.breaker_cooldown_ms < 1000 || config.breaker_cooldown_ms > 300000) {
+      send_error(resp, 400, "breakerCooldownMs must be between 1000 and 300000",
+                 "bad_request");
+      return;
+    }
+    config.isolated = body->contains("isolated")
+                          ? bool_field(*body, "isolated", false)
+                          : (existing ? existing->isolated : false);
+    if (existing && existing->isolated != config.isolated && proxies_->is_running(config.id)) {
+      send_error(resp, 409,
+                 "stop the proxy before changing isolated mode", "proxy_running");
+      return;
+    }
+    if (config.target.empty() && !config.upstreams.empty()) {
+      config.target = config.upstreams.front().url;
+    }
+    if (config.name.empty()) config.name = "Proxy " + std::to_string(config.listen_port);
+    if (config.listen_port < 1 || config.listen_port > 65535) {
+      send_error(resp, 400, "listenPort must be between 1 and 65535", "bad_request");
+      return;
+    }
+    if (!parse_url(config.target).valid) {
+      send_error(resp, 400, "target must be a valid http:// or https:// URL", "bad_request");
+      return;
+    }
+    if (body->contains("rules")) {
+      std::string rules_error;
+      config.rules = proxy_rules_field(*body, &rules_error);
+      if (!rules_error.empty()) {
+        send_error(resp, 400, rules_error, "bad_request");
+        return;
+      }
+    } else if (existing) {
+      config.rules = existing->rules;
+    }
+    if (existing) config.created_at = existing->created_at;
+    // Refuse accidental duplicate listeners.
+    for (const auto& other : store_.proxies()) {
+      if (other.id != config.id && other.listen_port == config.listen_port &&
+          lower(other.listen_host) == lower(config.listen_host)) {
+        send_error(resp, 409, "another proxy already uses this listen address", "port_in_use");
+        return;
+      }
+    }
+    std::string error;
+    if (!proxies_->reload(config, &error)) {
+      send_error(resp, 400, error, "proxy_save_failed");
+      return;
+    }
+    audit_event(store_, req, principal->user,
+                existing ? "proxy.update" : "proxy.create", config.name,
+                config.listen_host + ":" + std::to_string(config.listen_port));
+    const bool should_start = bool_field(*body, "start", false);
+    // reload() restarts a running proxy in place; only start when it is still
+    // stopped, otherwise this would report a spurious "already running".
+    if (should_start && !proxies_->is_running(config.id) &&
+        !proxies_->start(config.id, &error)) {
+      supervise_proxy(config, false);
+      send_json(resp, 200, {{"ok", true}, {"warning", error}, {"proxies", proxy_view()}});
+      return;
+    }
+    supervise_proxy(config, should_start || proxies_->is_running(config.id));
+    send_json(resp, 200, {{"ok", true}, {"proxies", proxy_view()}});
+  });
+
+  app_.del("/api/proxies/:id", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "proxy", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id == nullptr) {
+      send_error(resp, 400, "proxy id is required", "bad_request");
+      return;
+    }
+    const auto existing = store_.proxy(*id);
+    std::string error;
+    // Remove the desired-state entry first: otherwise the supervisor watchdog
+    // can restart the runtime between stop() and unregister_service().
+    if (supervisor_) supervisor_->unregister_service(*id);
+    proxies_->stop(*id, nullptr);
+    if (!store_.delete_proxy(*id, &error)) {
+      send_error(resp, 500, error);
+      return;
+    }
+    audit_event(store_, req, principal->user, "proxy.delete",
+                existing ? existing->name : *id, "");
+    send_json(resp, 200, {{"ok", true}, {"proxies", proxy_view()}});
+  });
+
+  app_.post("/api/proxies/:id/start", [this](uvcpp::uvcpp_web_request& req,
+                                             uvcpp::uvcpp_web_response& resp,
+                                             uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "proxy", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id == nullptr) {
+      send_error(resp, 400, "proxy id is required", "bad_request");
+      return;
+    }
+    std::string error;
+    if (!proxies_->start(*id, &error)) {
+      send_error(resp, 502, error, "proxy_start_failed");
+      return;
+    }
+    const auto existing = store_.proxy(*id);
+    if (supervisor_) supervisor_->set_desired(*id, true);
+    audit_event(store_, req, principal->user, "proxy.start",
+                existing ? existing->name : *id, "");
+    send_json(resp, 200, {{"ok", true}, {"proxies", proxy_view()}});
+  });
+
+  app_.post("/api/proxies/:id/stop", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "proxy", "debug");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id == nullptr) {
+      send_error(resp, 400, "proxy id is required", "bad_request");
+      return;
+    }
+    std::string error;
+    if (!proxies_->stop(*id, &error)) {
+      send_error(resp, 400, error, "proxy_stop_failed");
+      return;
+    }
+    const auto existing = store_.proxy(*id);
+    if (supervisor_) supervisor_->set_desired(*id, false);
+    audit_event(store_, req, principal->user, "proxy.stop",
+                existing ? existing->name : *id, "");
+    send_json(resp, 200, {{"ok", true}, {"proxies", proxy_view()}});
+  });
+
+  app_.get("/api/proxies/:id/logs", [this](uvcpp::uvcpp_web_request& req,
+                                           uvcpp::uvcpp_web_response& resp,
+                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "dashboard");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id == nullptr) {
+      send_error(resp, 400, "proxy id is required", "bad_request");
+      return;
+    }
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) after = std::strtoull(value->c_str(), nullptr, 10);
+    int limit = 100;
+    if (const std::string* value = req.query("limit")) limit = std::atoi(value->c_str());
+    send_json(resp, 200, {{"ok", true}, {"logs", proxies_->logs(*id, after, limit)}});
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Admin
+// ---------------------------------------------------------------------------
+void Application::register_admin_routes() {
+  app_.get("/api/supervisor", [this](uvcpp::uvcpp_web_request& req,
+                                     uvcpp::uvcpp_web_response& resp,
+                                     uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    if (!supervisor_) {
+      send_json(resp, 200, {{"ok", true}, {"services", nlohmann::json::array()}});
+      return;
+    }
+    send_json(resp, 200, supervisor_->snapshot());
+  });
+
+  app_.get("/api/supervisor/events", [this](uvcpp::uvcpp_web_request& req,
+                                            uvcpp::uvcpp_web_response& resp,
+                                            uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    std::uint64_t after = 0;
+    if (const std::string* value = req.query("after")) {
+      after = std::strtoull(value->c_str(), nullptr, 10);
+    }
+    int limit = 200;
+    if (const std::string* value = req.query("limit")) {
+      limit = std::atoi(value->c_str());
+    }
+    if (!supervisor_) {
+      send_json(resp, 200, {{"ok", true}, {"events", nlohmann::json::array()}});
+      return;
+    }
+    send_json(resp, 200, supervisor_->events(after, limit));
+  });
+
+  app_.post("/api/supervisor/:id/restart", [this](uvcpp::uvcpp_web_request& req,
+                                                   uvcpp::uvcpp_web_response& resp,
+                                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !supervisor_ || !supervisor_->restart(*id)) {
+      send_error(resp, 404, "supervised service not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.post("/api/supervisor/:id/stop-runtime", [this](uvcpp::uvcpp_web_request& req,
+                                                        uvcpp::uvcpp_web_response& resp,
+                                                        uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (!id || !supervisor_ || !supervisor_->stop_runtime(*id)) {
+      send_error(resp, 404, "supervised service not found", "not_found");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}});
+  });
+
+  app_.get("/api/audit", [this](uvcpp::uvcpp_web_request& req,
+                                uvcpp::uvcpp_web_response& resp,
+                                uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.users");
+    if (!principal) return;
+    std::int64_t after = 0;
+    if (const std::string* value = req.query("after")) {
+      after = std::strtoll(value->c_str(), nullptr, 10);
+    }
+    int limit = 200;
+    if (const std::string* value = req.query("limit")) {
+      const int parsed = std::atoi(value->c_str());
+      if (parsed > 0) limit = parsed;
+    }
+    nlohmann::json entries = nlohmann::json::array();
+    for (const auto& entry : store_.audit_entries(after, limit)) {
+      entries.push_back({{"id", entry.id},
+                         {"at", entry.at},
+                         {"userId", entry.user_id},
+                         {"username", entry.username},
+                         {"action", entry.action},
+                         {"target", entry.target},
+                         {"detail", entry.detail},
+                         {"ip", entry.ip}});
+    }
+    send_json(resp, 200, {{"ok", true}, {"entries", entries}});
+  });
+
+  app_.get("/api/backup", [this](uvcpp::uvcpp_web_request& req,
+                                 uvcpp::uvcpp_web_response& resp,
+                                 uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    const auto path = options_.data_dir / ("backup-" + random_hex(8) + ".db");
+    std::string error;
+    if (!store_.backup_database(path.string(), &error)) {
+      send_error(resp, 500, error.empty() ? "could not create the backup" : error,
+                 "backup_failed");
+      return;
+    }
+    std::error_code ec;
+    const auto size = std::filesystem::file_size(path, ec);
+    if (ec) {
+      std::filesystem::remove(path, ec);
+      send_error(resp, 500, "could not read the backup file", "backup_failed");
+      return;
+    }
+    audit_event(store_, req, principal->user, "backup.download", "",
+                std::to_string(size) + " bytes");
+    resp.set_header("content-type", "application/octet-stream")
+        .set_header("content-disposition", "attachment; filename=\"uvscope-backup.db\"")
+        .set_header("cache-control", "no-store");
+    resp.send_file(path.string(), static_cast<std::int64_t>(size),
+                   [path](int, std::uint64_t) {
+                     std::error_code remove_ec;
+                     std::filesystem::remove(path, remove_ec);
+                   });
+  });
+
+  app_.post("/api/backup/restore", [this](uvcpp::uvcpp_web_request& req,
+                                          uvcpp::uvcpp_web_response& resp,
+                                          uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    if (req.body_size() < 512) {
+      send_error(resp, 400, "the uploaded database is too small", "bad_request");
+      return;
+    }
+    if (req.body_size() > 64 * 1024 * 1024) {
+      send_error(resp, 413, "the uploaded database exceeds 64 MiB", "too_large");
+      return;
+    }
+    const std::string data(req.body_data(), req.body_size());
+    const std::string magic("SQLite format 3\0", 16);
+    if (data.compare(0, magic.size(), magic) != 0) {
+      send_error(resp, 400, "the upload is not a SQLite database", "bad_request");
+      return;
+    }
+    const auto path = options_.data_dir / "uvscope.db.restore";
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(data.data(), static_cast<std::streamsize>(data.size()));
+    out.close();
+    if (!out) {
+      send_error(resp, 500, "could not stage the restore", "restore_failed");
+      return;
+    }
+    audit_event(store_, req, principal->user, "backup.restore", "",
+                std::to_string(data.size()) + " bytes");
+    send_json(resp, 200, {{"ok", true},
+                          {"restartRequired", true},
+                          {"size", data.size()}});
+  });
+
+  app_.get("/api/settings", [this](uvcpp::uvcpp_web_request& req,
+                                   uvcpp::uvcpp_web_response& resp,
+                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    send_json(resp, 200,
+              {{"ok", true},
+               {"modules", store_.module_states()},
+               {"settings",
+                {{"autoUpdateCheck", store_.setting("update.auto", "1") == "1"},
+                 {"updateIntervalHours", std::atoi(store_.setting("update.interval", "24").c_str())},
+                 {"repo", UVSCOPE_GITHUB_URL},
+                 {"dataDir", store_.database_path().parent_path().string()}}}});
+  });
+
+  app_.put("/api/settings", [this](uvcpp::uvcpp_web_request& req,
+                                   uvcpp::uvcpp_web_response& resp,
+                                   uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.settings");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    std::string error;
+    if (body->contains("autoUpdateCheck") && (*body)["autoUpdateCheck"].is_boolean()) {
+      store_.set_setting("update.auto", (*body)["autoUpdateCheck"].get<bool>() ? "1" : "0", &error);
+    }
+    if (body->contains("updateIntervalHours") && (*body)["updateIntervalHours"].is_number_integer()) {
+      const int hours = std::max(1, std::min(168, (*body)["updateIntervalHours"].get<int>()));
+      store_.set_setting("update.interval", std::to_string(hours), &error);
+    }
+    if (body->contains("modules") && (*body)["modules"].is_object()) {
+      for (auto it = (*body)["modules"].begin(); it != (*body)["modules"].end(); ++it) {
+        if (!it.value().is_boolean()) continue;
+        if (!module_id_valid(it.key()) || it.key() == "all") continue;
+        if (!store_.set_module_enabled(it.key(), it.value().get<bool>(), &error)) {
+          send_error(resp, 400, error, "settings_save_failed");
+          return;
+        }
+        if (it.key() == "terminal" && !it.value().get<bool>() && terminal_) {
+          unsupervise_terminals();
+          terminal_->close_all();
+        }
+      }
+    }
+    audit_event(store_, req, principal->user, "settings.update", "", "");
+    send_json(resp, 200, {{"ok", true}, {"modules", store_.module_states()}});
+  });
+
+  app_.get("/api/users", [this](uvcpp::uvcpp_web_request& req,
+                                uvcpp::uvcpp_web_response& resp,
+                                uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.users");
+    if (!principal) return;
+    nlohmann::json users = nlohmann::json::array();
+    for (const auto& user : store_.list_users()) users.push_back(user_json(user));
+    send_json(resp, 200, {{"ok", true}, {"users", users}});
+  });
+
+  app_.post("/api/users", [this](uvcpp::uvcpp_web_request& req,
+                                 uvcpp::uvcpp_web_response& resp,
+                                 uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.users");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string username = string_field(*body, "username");
+    const std::string password = string_field(*body, "password");
+    const std::string role = string_field(*body, "role", "viewer");
+    std::string error;
+    if (!store_.create_user(username, password, role, &error)) {
+      send_error(resp, 400, error, "user_create_failed");
+      return;
+    }
+    const auto created = store_.user_by_username(username);
+    audit_event(store_, req, principal->user, "user.create", username, "role=" + role);
+    send_json(resp, 201, {{"ok", true}, {"user", created ? user_json(*created) : nlohmann::json()}});
+  });
+
+  app_.patch("/api/users/:id", [this](uvcpp::uvcpp_web_request& req,
+                                      uvcpp::uvcpp_web_response& resp,
+                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.users");
+    if (!principal) return;
+    const std::string* id_text = req.param("id");
+    if (id_text == nullptr) {
+      send_error(resp, 400, "user id is required", "bad_request");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::int64_t id = std::strtoll(id_text->c_str(), nullptr, 10);
+    std::optional<std::string> role;
+    if (body->contains("role") && (*body)["role"].is_string()) role = (*body)["role"].get<std::string>();
+    std::optional<bool> enabled;
+    if (body->contains("enabled") && (*body)["enabled"].is_boolean()) {
+      enabled = (*body)["enabled"].get<bool>();
+    }
+    if (id == principal->user.id && enabled && !*enabled) {
+      send_error(resp, 400, "you cannot disable your own account", "self_disable");
+      return;
+    }
+    std::optional<std::string> password;
+    if (body->contains("password") && (*body)["password"].is_string() &&
+        !(*body)["password"].get<std::string>().empty()) {
+      password = (*body)["password"].get<std::string>();
+    }
+    std::string error;
+    if (!store_.update_user(id, role, enabled, password, &error)) {
+      send_error(resp, 400, error, "user_update_failed");
+      return;
+    }
+    const auto updated = store_.user_by_id(id);
+    audit_event(store_, req, principal->user, "user.update",
+                updated ? updated->username : std::to_string(id), "admin.users");
+    send_json(resp, 200, {{"ok", true}, {"user", updated ? user_json(*updated) : nlohmann::json()}});
+  });
+
+  app_.del("/api/users/:id", [this](uvcpp::uvcpp_web_request& req,
+                                    uvcpp::uvcpp_web_response& resp,
+                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.users");
+    if (!principal) return;
+    const std::string* id_text = req.param("id");
+    if (id_text == nullptr) {
+      send_error(resp, 400, "user id is required", "bad_request");
+      return;
+    }
+    const std::int64_t id = std::strtoll(id_text->c_str(), nullptr, 10);
+    if (id == principal->user.id) {
+      send_error(resp, 400, "you cannot delete your own account", "self_delete");
+      return;
+    }
+    const auto target_user = store_.user_by_id(id);
+    std::string error;
+    if (!store_.delete_user(id, &error)) {
+      send_error(resp, 400, error, "user_delete_failed");
+      return;
+    }
+    audit_event(store_, req, principal->user, "user.delete",
+                target_user ? target_user->username : std::to_string(id), "");
+    send_ok(resp);
+  });
+
+  app_.post("/api/reset", [this](uvcpp::uvcpp_web_request& req,
+                                 uvcpp::uvcpp_web_response& resp,
+                                 uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "admin.reset");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string module = string_field(*body, "module", "all");
+    if (!module_id_valid(module)) {
+      send_error(resp, 400, "unknown module", "bad_request");
+      return;
+    }
+    std::string error;
+    // Every service class is supervised now, so a reset must unregister the
+    // desired-state entries before it tears the runtimes down; otherwise the
+    // watchdog keeps resurrecting services whose config was just deleted.
+    auto unregister_kind = [this](const std::string& kind) {
+      if (supervisor_) supervisor_->unregister_kind(kind);
+    };
+    auto remove_runtimes = [this] {
+      if (transport_) {
+        const auto state = transport_->listeners();
+        for (const auto& item : state.value("listeners", nlohmann::json::array())) {
+          transport_->remove_listener(item.value("id", std::string()), nullptr);
+        }
+      }
+      if (socks5_) {
+        const auto state = socks5_->servers();
+        for (const auto& item : state.value("servers", nlohmann::json::array())) {
+          socks5_->remove_server(item.value("id", std::string()), nullptr);
+        }
+      }
+    };
+    if (module == "all") {
+      unregister_kind("proxy");
+      unregister_kind("listener");
+      unregister_kind("socks5");
+      unregister_kind("terminal");
+      if (terminal_) terminal_->close_all();
+      remove_runtimes();
+      if (proxies_) proxies_->stop_all();
+      if (!store_.reset_database(&error)) {
+        send_error(resp, 500, "database reset failed: " + error, "reset_failed");
+        return;
+      }
+      proxies_.reset(new ProxyManager(store_, options_.self_path));
+      Auth::clear_cookie(resp);
+      send_json(resp, 200, {{"ok", true}, {"setupRequired", true}});
+      return;
+    }
+    if (module == "proxy") {
+      unregister_kind("proxy");
+      if (proxies_) proxies_->stop_all();
+    }
+    if (module == "tcpudp") {
+      unregister_kind("listener");
+      unregister_kind("socks5");
+      remove_runtimes();
+    }
+    if (module == "terminal") {
+      unregister_kind("terminal");
+      if (terminal_) terminal_->close_all();
+    }
+    if (!store_.reset_module(module, &error)) {
+      send_error(resp, 500, error, "reset_failed");
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}, {"module", module}});
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Updates / about
+// ---------------------------------------------------------------------------
+nlohmann::json Application::github_get(const std::string& api_path, int* error_code,
+                                       std::string* error) const {
+  if (error_code) *error_code = 0;
+  uvcpp::uvcpp_ssl_context ssl(uvcpp::tls_mode::CLIENT, uvcpp::tls_version::TLS_1_2);
+  const std::string ca = find_ca_bundle(executable_dir(nullptr));
+  if (!ca.empty()) ssl.load_ca_file(ca);
+  ssl.set_verify_mode(uvcpp::tls_verify_mode::PEER_STRICT);
+  uvcpp::uvcpp_http_client client;
+  client.set_ssl_context(&ssl);
+#if UVCPP_ZLIB_ENABLE
+  client.set_compression_enabled(true);
+#endif
+  int rc = client.connect_wait("api.github.com", 443, 12000);
+  if (rc != 0) {
+    if (error_code) *error_code = rc;
+    if (error) *error = uv_error_string(rc);
+    return nullptr;
+  }
+  uvcpp::uvcpp_http_request request = uvcpp::uvcpp_http_request::make_get(api_path);
+  request.set_header("user-agent", "uvscope/" UVSCOPE_VERSION);
+  request.set_header("accept", "application/vnd.github+json");
+  uvcpp::uvcpp_http_response response;
+  rc = client.send_wait_ssl(request, response, 15000);
+  if (rc != 0) {
+    if (error_code) *error_code = rc;
+    if (error) *error = uv_error_string(rc);
+    return nullptr;
+  }
+  if (static_cast<int>(response.status_code) < 200 || static_cast<int>(response.status_code) >= 300) {
+    if (error) {
+      *error = "GitHub API returned HTTP " + std::to_string(static_cast<int>(response.status_code));
+    }
+    return nullptr;
+  }
+  nlohmann::json parsed = nlohmann::json::parse(response.body.to_string(), nullptr, false);
+  if (parsed.is_discarded()) {
+    if (error) *error = "GitHub API returned invalid JSON";
+    return nullptr;
+  }
+  return parsed;
+}
+
+nlohmann::json Application::update_payload() {
+  nlohmann::json out = {{"ok", true},
+                        {"currentVersion", UVSCOPE_VERSION},
+                        {"latestVersion", UVSCOPE_VERSION},
+                        {"updateAvailable", false},
+                        {"checkedAt", now_iso8601()},
+                        {"repository", UVSCOPE_GITHUB_URL}};
+  int rc = 0;
+  std::string error;
+  const std::string releases_path =
+      "/repos/" UVSCOPE_GITHUB_OWNER "/" UVSCOPE_GITHUB_REPO "/releases/latest";
+  nlohmann::json release = github_get(releases_path, &rc, &error);
+  if (release.is_object()) {
+    const std::string tag = release.value("tag_name", std::string());
+    const std::string name = release.value("name", tag);
+    const std::string notes = release.value("body", std::string());
+    out["latestVersion"] = tag;
+    out["releaseName"] = name;
+    out["releaseNotes"] = notes.size() > 12000 ? notes.substr(0, 12000) : notes;
+    out["publishedAt"] = release.value("published_at", std::string());
+    out["htmlUrl"] = release.value("html_url", UVSCOPE_GITHUB_URL);
+    out["updateAvailable"] = version_newer(tag, UVSCOPE_VERSION);
+  } else {
+    out["ok"] = false;
+    out["error"] = error.empty() ? "update lookup failed" : error;
+  }
+
+  const std::string repo_path = "/repos/" UVSCOPE_GITHUB_OWNER "/" UVSCOPE_GITHUB_REPO;
+  nlohmann::json repo = github_get(repo_path, &rc, &error);
+  if (repo.is_object()) {
+    out["starCount"] = repo.value("stargazers_count", 0);
+    out["forks"] = repo.value("forks_count", 0);
+    out["openIssues"] = repo.value("open_issues_count", 0);
+    out["repoDescription"] = repo.value("description", std::string());
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(update_mutex_);
+    update_cache_ = out;
+    update_checked_at_ = now_unix();
+    if (repo.is_object()) repo_cache_ = repo;
+  }
+  return out;
+}
+
+void Application::register_update_routes() {
+  app_.get("/api/about", [this](uvcpp::uvcpp_web_request& req,
+                                uvcpp::uvcpp_web_response& resp,
+                                uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "about");
+    if (!principal) return;
+    std::int64_t stars = 0;
+    {
+      std::lock_guard<std::mutex> lock(update_mutex_);
+      if (repo_cache_.is_object()) stars = repo_cache_.value("stargazers_count", 0LL);
+    }
+    send_json(resp, 200,
+              {{"ok", true},
+               {"name", "uvscope"},
+               {"version", UVSCOPE_VERSION},
+               {"libuvcpp", uvcpp::version_string()},
+               {"libuv", libuv_version_string()},
+               {"platform", platform_name()},
+               {"license", "MIT"},
+               {"repository", UVSCOPE_GITHUB_URL},
+               {"issues", std::string(UVSCOPE_GITHUB_URL) + "/issues"},
+               {"starCount", stars},
+               {"description",
+                "A libuvcpp-powered multi-protocol web debugging workbench and gateway"},
+               {"modules", store_.module_states()},
+               {"capabilities",
+                {"HTTP/1.1 debugger", "HTTP/2 preference (experimental)", "HTTP/3 preference (experimental)",
+                 "TCP probe", "UDP datagram probe", "WebSocket console", "TLS certificate decoder",
+                 "SOAP/WSDL workbench", "HTTP reverse proxy", "SQLite auth and RBAC"}}});
+  });
+
+  app_.get("/api/update/check", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next next) {
+    const auto principal = auth_.require(req, resp, "about");
+    if (!principal) return;
+    const std::string* force = req.query("force");
+    {
+      std::lock_guard<std::mutex> lock(update_mutex_);
+      if ((force == nullptr || *force != "1") && update_cache_.is_object() &&
+          !update_cache_.empty() && now_unix() - update_checked_at_ < 900) {
+        nlohmann::json cached = update_cache_;
+        cached["cached"] = true;
+        send_json(resp, 200, cached);
+        return;
+      }
+    }
+    post_job([this] { return JobResult{200, update_payload()}; }, &resp, next);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Jobs and history
+// ---------------------------------------------------------------------------
+bool Application::post_job(std::function<JobResult()> work, uvcpp::uvcpp_web_response* resp,
+                           uvcpp::uvcpp_web_next next,
+                           std::function<void(JobResult&)> after) {
+  auto* done = new JobResult();
+  auto* req = new uvcpp::uvcpp_work();
+  if (req->init() != 0) {
+    delete req;
+    delete done;
+    send_error(*resp, 500, "could not initialize background work", "internal_error");
+    return false;
+  }
+  const int rc = req->queue_work(
+      app_.loop(), [job = std::move(work), done](uvcpp::uvcpp_work*) {
+        try {
+          *done = job();
+        } catch (const std::exception& ex) {
+          done->status = 500;
+          done->body = {{"ok", false}, {"error", std::string("background job failed: ") + ex.what()}};
+        } catch (...) {
+          done->status = 500;
+          done->body = {{"ok", false}, {"error", "background job failed"}};
+        }
+      },
+      [resp, next, done, after = std::move(after)](uvcpp::uvcpp_work* w, int status) {
+        if (status != 0) {
+          done->status = 500;
+          done->body = {{"ok", false},
+                        {"error", "background work failed: " + uv_error_string(status)}};
+        }
+        if (after) after(*done);
+        std::string text = done->body.dump();
+        resp->status(done->status).set_header("cache-control", "no-store").json_str(std::move(text));
+        resp->end();
+        next();
+        delete done;
+        delete w;
+      });
+  if (rc != 0) {
+    delete req;
+    delete done;
+    send_error(*resp, 503, "could not queue background work", "work_queue_full");
+    return false;
+  }
+  return true;
+}
+
+void Application::add_history(const Principal& principal, const std::string& kind,
+                              const std::string& summary, const nlohmann::json& result) {
+  HistoryItem item;
+  item.user_id = principal.user.id;
+  item.kind = kind;
+  item.summary = summary;
+  item.status = result.value("ok", false) ? "success" : "error";
+  item.http_status = result.value("status", 0);
+  if (result.contains("timing") && result["timing"].is_object()) {
+    item.latency_ms = result["timing"].value("totalMs", 0LL);
+  }
+  item.size_bytes = result.value("bodySize", 0LL);
+  nlohmann::json detail = {{"request", result.value("request", nlohmann::json::object())},
+                           {"status", item.http_status},
+                           {"error", result.value("error", std::string())},
+                           {"timing", result.value("timing", nlohmann::json::object())}};
+  if (kind == "tcp" || kind == "udp") {
+    detail["sent"] = result.value("sent", nlohmann::json::object());
+    detail["received"] = result.value("received", nlohmann::json::object());
+  }
+  if (kind == "tls") {
+    detail["subject"] = result.value("subject", std::string());
+    detail["issuer"] = result.value("issuer", std::string());
+    detail["daysRemaining"] = result.value("daysRemaining", 0);
+  }
+  item.detail = detail.dump();
+  store_.add_history(std::move(item));
+}
+
+// ---------------------------------------------------------------------------
+// Self-check
+// ---------------------------------------------------------------------------
+int Application::self_check() {
+  uvcpp::uvcpp_set_threadpool_size(0);
+  int failures = 0;
+  auto check = [&failures](bool ok, const char* name) {
+    std::printf("  [%s] %s\n", ok ? "PASS" : "FAIL", name);
+    if (!ok) ++failures;
+  };
+  std::printf("uvscope %s self-check\n", UVSCOPE_VERSION);
+  check(uvcpp::version_string() != nullptr, "libuvcpp reports a version");
+
+  const std::string hash = password_hash("correct horse battery staple");
+  check(!hash.empty(), "password hash created");
+  check(password_verify("correct horse battery staple", hash), "password verifies");
+  check(!password_verify("wrong password", hash), "wrong password rejected");
+
+  const auto temp = std::filesystem::temp_directory_path() / ("uvscope-selfcheck-" + random_hex(6));
+  std::string error;
+  check(ensure_directory(temp, &error), "temporary data directory created");
+  Store store;
+  check(store.open(temp / "uvscope.db", &error), "SQLite database opens");
+  if (store.is_open()) {
+    check(!store.initialized(), "fresh database needs setup");
+    check(store.initialize_admin("admin", "admin-password", &error), "initial admin created");
+    const auto user = store.verify_login("admin", "admin-password", &error);
+    check(user.has_value(), "admin login verifies");
+    if (user) {
+      const std::string token = store.create_session(user->id);
+      check(!token.empty(), "session created");
+      const auto session = store.session_by_token(token);
+      check(session.has_value() && session->user.username == "admin", "session resolves");
+      store.delete_session(token);
+    }
+    store.close();
+  } else {
+    check(false, "SQLite database opens");
+  }
+
+  // Local CA lifecycle: create the root, issue a server certificate signed by
+  // it (leaf + root bundle) and renew it in place.
+  CertificateManager certificates(temp / "certs");
+  check(!certificates.ca_exists(), "fresh vault has no local CA");
+  error.clear();
+  auto ca = certificates.create_ca("self-check CA", 365, &error);
+  check(ca.is_object() && ca.value("ok", false), "local CA created");
+  check(certificates.ca_exists(), "local CA files exist");
+  GenerateCertificateInput issued_input;
+  issued_input.name = "self-check leaf";
+  issued_input.common_name = "localhost";
+  issued_input.sans = {"localhost", "127.0.0.1"};
+  issued_input.days = 30;
+  error.clear();
+  auto issued = certificates.issue(issued_input, &error);
+  check(issued.is_object(), "CA-signed certificate issued");
+  if (issued.is_object()) {
+    const auto meta = issued.value("certificate", nlohmann::json::object());
+    check(meta.value("source", std::string()) == "ca",
+          "issued certificate records the CA source");
+    const std::string issued_id = meta.value("id", std::string());
+    const auto detail = certificates.get(issued_id);
+    const auto parsed =
+        detail.value("certificate", nlohmann::json::object())
+            .value("certificate", nlohmann::json::object());
+    check(parsed.value("certificateCount", 0) >= 2,
+          "issued bundle contains the leaf and the CA");
+    error.clear();
+    auto renewed = certificates.renew(issued_id, 60, &error);
+    check(renewed.is_object() &&
+              renewed["certificate"].value("renewCount", 0) == 1,
+          "certificate renewal updates the record");
+    check(renewed.is_object() &&
+              renewed["certificate"].value("keyPath", std::string()) ==
+                  meta.value("keyPath", std::string()),
+          "renewal keeps the certificate paths");
+  }
+
+  // Length-prefixed JSON IPC over a pipe, including spawn and clean shutdown.
+  std::string self_path = options_.self_path;
+  if (self_path.empty()) {
+    const auto dir = executable_dir(nullptr);
+#if defined(_WIN32)
+    self_path = (dir / "uvscope.exe").string();
+#else
+    self_path = (dir / "uvscope").string();
+#endif
+  }
+  std::string ipc_error;
+  check(run_ipc_self_check(self_path, &ipc_error), "IPC child ping/pong");
+  if (!ipc_error.empty()) std::printf("    %s\n", ipc_error.c_str());
+
+  uvcpp::uvcpp_web_app local;
+  local.set_host("127.0.0.1").set_port(0).set_access_log(false);
+  local.get("/hello", [](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
+                         uvcpp::uvcpp_web_next) {
+    resp.json_str("{\"hello\":true}");
+    resp.end();
+  });
+  const int rc = local.start();
+  check(rc == 0, "ephemeral HTTP server starts");
+  if (rc == 0) {
+    HttpProbeInput input;
+    input.url = "http://127.0.0.1:" + std::to_string(local.bound_port()) + "/hello";
+    const nlohmann::json result = run_http_probe(input);
+    check(result.value("ok", false) && result.value("status", 0) == 200,
+          "libuvcpp HTTP self-request succeeds");
+    std::string proxy_child_error;
+    check(run_proxy_child_self_check(self_path, local.bound_port(), &proxy_child_error),
+          "IPC proxy child request");
+    if (!proxy_child_error.empty()) std::printf("    %s\n", proxy_child_error.c_str());
+    local.stop();
+    local.join();
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(temp, ec);
+  std::printf("%s: %d failure(s)\n", failures == 0 ? "self-check OK" : "self-check FAILED", failures);
+  return failures == 0 ? 0 : 1;
+}
+
+}  // namespace uvscope
