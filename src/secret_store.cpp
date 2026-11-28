@@ -73,8 +73,11 @@ bool write_new_key_file(const std::filesystem::path& path,
                         const std::array<unsigned char, kKeyBytes>& key,
                         std::string* error) {
 #if defined(_WIN32)
-  const int fd = ::_open(path.string().c_str(),
-                         _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+  // _wopen keeps non-ASCII user directories (a Chinese profile name, for
+  // example) working; _open would go through the narrow ANSI code page.
+  const int fd = ::_wopen(path.c_str(),
+                          _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+                          _S_IREAD | _S_IWRITE);
   if (fd < 0) {
     if (error) *error = "cannot create the routing key file";
     return false;
