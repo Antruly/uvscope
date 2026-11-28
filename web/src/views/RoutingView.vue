@@ -12,6 +12,9 @@ interface ProxyTarget {
   host: string
   port: number
   username: string
+  hasPassword?: boolean
+  password?: string
+  clearPassword?: boolean
 }
 
 interface AddressGroupInfo {
@@ -76,7 +79,19 @@ const builtinGroups = computed(() => groups.value.filter((group) => group.builti
 const customGroups = computed(() => groups.value.filter((group) => !group.builtin))
 
 function emptyProxy(): ProxyTarget {
-  return { protocol: 'socks5', host: '', port: 0, username: '' }
+  return { protocol: 'socks5', host: '', port: 0, username: '', password: '', clearPassword: false }
+}
+
+function proxyPayload(proxy: ProxyTarget): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    protocol: proxy.protocol,
+    host: proxy.host,
+    port: proxy.port,
+    username: proxy.username,
+  }
+  if (proxy.password) payload.password = proxy.password
+  else if (proxy.clearPassword) payload.clearPassword = true
+  return payload
 }
 
 function groupName(id: string): string {
@@ -185,12 +200,12 @@ async function saveRules() {
   const payload = {
     rules: rules.value.map((rule) =>
       rule.action === 'proxy'
-        ? { id: rule.id, groupId: rule.groupId, action: rule.action, proxy: rule.proxy }
+        ? { id: rule.id, groupId: rule.groupId, action: rule.action, proxy: proxyPayload(rule.proxy) }
         : { id: rule.id, groupId: rule.groupId, action: 'direct' },
     ),
     default:
       defaultAction.value === 'proxy'
-        ? { action: 'proxy', proxy: defaultProxy.value }
+        ? { action: 'proxy', proxy: proxyPayload(defaultProxy.value) }
         : { action: 'direct' },
   }
   saving.value = true
@@ -378,6 +393,20 @@ onMounted(load)
                   <span>{{ t('routing.rules.username') }}</span>
                   <input v-model="rule.proxy.username" class="mono" spellcheck="false" />
                 </label>
+                <label class="field">
+                  <span>{{ t('routing.rules.password') }}</span>
+                  <input
+                    v-model="rule.proxy.password"
+                    type="password"
+                    class="mono"
+                    :placeholder="rule.proxy.hasPassword ? t('routing.rules.passwordStored') : ''"
+                    autocomplete="new-password"
+                  />
+                </label>
+                <label v-if="rule.proxy.hasPassword" class="listener-check">
+                  <input v-model="rule.proxy.clearPassword" type="checkbox" />
+                  {{ t('routing.rules.clearPassword') }}
+                </label>
               </template>
             </div>
             <div class="routing-rule__actions">
@@ -430,6 +459,20 @@ onMounted(load)
             <label class="field">
               <span>{{ t('routing.rules.username') }}</span>
               <input v-model="defaultProxy.username" class="mono" spellcheck="false" />
+            </label>
+            <label class="field">
+              <span>{{ t('routing.rules.password') }}</span>
+              <input
+                v-model="defaultProxy.password"
+                type="password"
+                class="mono"
+                :placeholder="defaultProxy.hasPassword ? t('routing.rules.passwordStored') : ''"
+                autocomplete="new-password"
+              />
+            </label>
+            <label v-if="defaultProxy.hasPassword" class="listener-check">
+              <input v-model="defaultProxy.clearPassword" type="checkbox" />
+              {{ t('routing.rules.clearPassword') }}
             </label>
           </template>
         </div>

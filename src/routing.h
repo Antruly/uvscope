@@ -47,6 +47,8 @@ struct RoutingProxy {
   std::string host;
   int port = 0;
   std::string username;
+  // AES-256-GCM blob ("v1:..."), never the plaintext. Empty = no password.
+  std::string passwordEnc;
 };
 
 struct RouteRule {
@@ -102,6 +104,8 @@ std::vector<std::string> matching_group_ids(
 nlohmann::json address_group_json(const AddressGroup& group);
 nlohmann::json routing_proxy_json(const RoutingProxy& proxy);
 nlohmann::json routing_config_json(const RoutingConfig& config);
+// The persisted shape additionally carries the encrypted password blob.
+nlohmann::json routing_config_storage_json(const RoutingConfig& config);
 
 // Validates one custom group (`{name, cidrs[]}`); an id is required.
 bool custom_group_from_json(const nlohmann::json& value, AddressGroup* out,

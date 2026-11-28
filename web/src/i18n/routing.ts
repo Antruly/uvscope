@@ -39,6 +39,9 @@ const en: Record<string, string> = {
   'routing.rules.host': 'Host',
   'routing.rules.port': 'Port',
   'routing.rules.username': 'Username',
+  'routing.rules.password': 'Password',
+  'routing.rules.passwordStored': 'stored; leave empty to keep',
+  'routing.rules.clearPassword': 'Clear the stored password',
   'routing.rules.add': 'Add rule',
   'routing.rules.save': 'Save rules',
   'routing.rules.up': 'Move up',
@@ -46,7 +49,7 @@ const en: Record<string, string> = {
   'routing.rules.remove': 'Remove rule',
   'routing.rules.default': 'Default action',
   'routing.rules.credentialsHint':
-    'Upstream credentials arrive with the proxy client release; leave the password empty for now.',
+    'Passwords are encrypted at rest (AES-256-GCM with a key next to the database). Leaving the field empty keeps the stored password; ticking Clear removes it.',
 
   'routing.match.eyebrow': 'Matcher',
   'routing.match.title': 'Test a destination',
@@ -107,13 +110,17 @@ const zh: Record<string, string> = {
   'routing.rules.host': '主机',
   'routing.rules.port': '端口',
   'routing.rules.username': '用户名',
+  'routing.rules.password': '密码',
+  'routing.rules.passwordStored': '已保存；留空表示保持',
+  'routing.rules.clearPassword': '清除已保存的密码',
   'routing.rules.add': '添加规则',
   'routing.rules.save': '保存规则',
   'routing.rules.up': '上移',
   'routing.rules.down': '下移',
   'routing.rules.remove': '删除规则',
   'routing.rules.default': '默认动作',
-  'routing.rules.credentialsHint': '上游代理的密码要等客户端版本带来密钥存储，暂时留空。',
+  'routing.rules.credentialsHint':
+    '密码以 AES-256-GCM 加密存储（密钥文件与数据库同目录）。留空表示保持原密码；勾选“清除”则删除。',
 
   'routing.match.eyebrow': '匹配测试',
   'routing.match.title': '测试一个目的地',

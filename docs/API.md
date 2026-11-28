@@ -356,9 +356,17 @@ the ordered rule list and the default action. All of it is admin-only (`admin.se
   /api/routing/match` returns `{ok, address, groups[], matched, groupId, ruleId, action, proxy,
   reason}` where `groups[]` is every group containing the address and `reason` is `rule` or
   `default`.
-- `action` is `direct` or `proxy`. A proxy target carries `{protocol, host, port, username}`.
-  Upstream credentials are not persisted yet; a rule that includes a `password` is rejected with
-  `bad_request` rather than dropping the secret silently.
+- `action` is `direct` or `proxy`. A proxy target carries `{protocol, host, port, username,
+  hasPassword}`. Supplying `password` stores it encrypted (AES-256-GCM, key file `routing.key`
+  next to the database); the plaintext and the ciphertext are never returned by the API. Omitting
+  `password` keeps the stored value for the same rule id, and `clearPassword: true` removes it.
+  A client-supplied `passwordEnc` is discarded.
+- Routing is applied by in-process SOCKS5 servers through libuvcpp's `route_target`: a numeric
+  target is matched against the rules and a `direct` decision keeps the old path. Only a SOCKS5
+  upstream is implemented; a rule pointing at an `http` upstream fails the CONNECT instead of
+  falling back to a direct dial. A domain target cannot be matched by address, so it only follows
+  the default action (the proxy still resolves it as `ATYP=DOMAIN`). Isolated (`--socks5-child`)
+  servers do not receive the rules and keep dialling directly.
 - Custom groups are stored as CIDR text in the `routing.groups` setting; rules live in
   `routing.rules`. The rule ids are generated on save and are stable across updates.
 
