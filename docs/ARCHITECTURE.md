@@ -256,10 +256,16 @@ proxies(id PK, name, listen_host, listen_port, target, auto_start, tls, cert_pat
 - Custom groups are stored as CIDR text under `routing.groups`; `routing.rules` keeps an ordered
   `{groupId, action, proxy}` list plus a default action. The first group containing the
   destination wins; private ranges match no built-in group and fall through to the default.
-- The rules are consumed by the API and the matcher today. Wiring them into the SOCKS5 server
-  needs libuvcpp's `route_target` hook (upstream PR #121); until that ships, running servers keep
-  dialling directly. Upstream proxy credentials are not stored yet, so a rule carrying a password
-  is rejected instead of silently dropping it.
+- Running SOCKS5 servers consume the rules through libuvcpp's `route_target` hook. The handler
+  works from an in-memory snapshot rebuilt whenever the API changes a group or a rule, so a
+  CONNECT never touches SQLite; numeric targets are matched, a `direct` decision keeps the old
+  path, and a SOCKS5 upstream is dialled through the same client used for outbound probes.
+- Upstream passwords are stored as AES-256-GCM blobs (`v1:` values, key file `routing.key` next
+  to the database) and decrypted only for the dial. The API never returns the plaintext or the
+  blob; it reports `hasPassword`. Editing a rule without a new password keeps the stored blob.
+  An unsupported upstream (`http`) or an undecryptable blob fails the CONNECT instead of silently
+  dialling directly. Domain targets only follow the default action; isolated servers do not
+  receive the snapshot yet.
 
 ## Response preview safety
 

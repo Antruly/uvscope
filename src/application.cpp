@@ -34,6 +34,7 @@
 #include "ipc.h"
 #include "net_probe.h"
 #include "proxy_child.h"
+#include "secret_store.h"
 #include "tls_probe.h"
 #include "util.h"
 #include "version.h"
@@ -672,6 +673,8 @@ bool Application::initialize() {
     std::fprintf(stderr, "uvscope: cannot open database: %s\n", error.c_str());
     return false;
   }
+  secrets_.reset(new SecretStore(options_.data_dir / "routing.key"));
+  reload_routing();
   proxies_.reset(new ProxyManager(store_, options_.self_path));
   supervisor_.reset(new Supervisor(
       [this](std::function<void()> fn) { app_.post(std::move(fn)); }));
@@ -690,6 +693,10 @@ bool Application::initialize() {
     supervise_proxy(config, config.auto_start);
   }
   socks5_.reset(new Socks5Manager(options_.self_path));
+  socks5_->set_route_decider(
+      [this](const std::string& host, int port) {
+        return route_plan_for(host, port);
+      });
   for (const auto& server : store_.socks5_servers()) {
     if (!socks5_->add_server(server, nullptr)) continue;
     supervise_socks5(server, server.auto_start);
@@ -823,6 +830,64 @@ int Application::run() {
 // ---------------------------------------------------------------------------
 // Middleware
 // ---------------------------------------------------------------------------
+void Application::reload_routing() {
+  auto snapshot = std::make_shared<RoutingSnapshot>();
+  snapshot->groups = builtin_address_groups();
+  for (auto& group : store_.address_groups()) {
+    snapshot->groups.push_back(std::move(group));
+  }
+  snapshot->config = store_.routing_config();
+  std::lock_guard<std::mutex> lock(routing_mutex_);
+  routing_snapshot_ = std::move(snapshot);
+}
+
+Socks5RoutePlan Application::route_plan_for(const std::string& host, int port) {
+  (void)port;
+  Socks5RoutePlan plan;
+  std::shared_ptr<const RoutingSnapshot> snapshot;
+  {
+    std::lock_guard<std::mutex> lock(routing_mutex_);
+    snapshot = routing_snapshot_;
+  }
+  if (!snapshot) return plan;
+
+  RoutingProxy proxy;
+  IpAddress ip;
+  std::string parse_error;
+  if (parse_ip_address(host, &ip, &parse_error)) {
+    const RouteDecision decision =
+        route_decide(snapshot->config, snapshot->groups, ip);
+    if (decision.action != "proxy") return plan;
+    proxy = decision.proxy;
+  } else {
+    // The rules match addresses only; a domain target can only follow the
+    // default action. The proxy still resolves the name (ATYP=DOMAIN).
+    if (snapshot->config.defaultAction != "proxy") return plan;
+    proxy = snapshot->config.defaultProxy;
+  }
+
+  // Only SOCKS5 upstreams exist today. An HTTP upstream must fail loudly: a
+  // quiet direct dial would leak the very traffic the rule wanted proxied.
+  if (proxy.protocol != "socks5" || proxy.host.empty() || proxy.port <= 0) {
+    plan.deny = true;
+    return plan;
+  }
+  plan.upstream = true;
+  plan.host = proxy.host;
+  plan.port = proxy.port;
+  plan.username = proxy.username;
+  if (!proxy.passwordEnc.empty()) {
+    std::string password;
+    if (!secrets_ || !secrets_->decrypt(proxy.passwordEnc, &password, nullptr)) {
+      plan.upstream = false;
+      plan.deny = true;
+      return plan;
+    }
+    plan.password = std::move(password);
+  }
+  return plan;
+}
+
 void Application::register_middleware() {
   app_.use([](uvcpp::uvcpp_web_request&, uvcpp::uvcpp_web_response& resp,
               uvcpp::uvcpp_web_next next) {
@@ -2275,6 +2340,7 @@ void Application::register_routing_routes() {
       send_error(resp, 500, error, "persist_failed");
       return;
     }
+    reload_routing();
     audit_event(store_, req, principal->user, "routing.group.create",
                 group.id, group.name);
     send_json(resp, 200, {{"ok", true}, {"group", address_group_json(group)}});
@@ -2324,6 +2390,7 @@ void Application::register_routing_routes() {
       send_error(resp, 500, error, "persist_failed");
       return;
     }
+    reload_routing();
     audit_event(store_, req, principal->user, "routing.group.update", *id, "");
     send_json(resp, 200, {{"ok", true}, {"group", address_group_json(*it)}});
   });
@@ -2367,6 +2434,7 @@ void Application::register_routing_routes() {
       send_error(resp, 500, error, "persist_failed");
       return;
     }
+    reload_routing();
     audit_event(store_, req, principal->user, "routing.group.delete", *id, "");
     send_json(resp, 200, {{"ok", true}});
   });
@@ -2378,10 +2446,81 @@ void Application::register_routing_routes() {
     if (!principal) return;
     const auto body = parse_json(req, resp);
     if (!body) return;
+    nlohmann::json payload = *body;
+    std::string error;
+    // A supplied `password` is encrypted before it reaches the rule parser;
+    // any client-supplied `passwordEnc` is discarded so a caller cannot plant
+    // an arbitrary blob. Without a new password the stored blob of the same
+    // rule id is kept, so editing a rule does not silently clear it.
+    const RoutingConfig current = store_.routing_config();
+    std::map<std::string, std::string> existing_passwords;
+    for (const auto& rule : current.rules) {
+      existing_passwords[rule.id] = rule.proxy.passwordEnc;
+    }
+    const std::string default_password = current.defaultProxy.passwordEnc;
+    auto normalize_proxy = [this, &error](nlohmann::json& container,
+                                          const std::string& fallback) -> bool {
+      if (!container.is_object()) return true;
+      auto proxy = container.find("proxy");
+      if (proxy == container.end() || !proxy->is_object()) return true;
+      proxy->erase("passwordEnc");
+      auto clear = proxy->find("clearPassword");
+      if (clear != proxy->end()) {
+        const bool should_clear = clear->is_boolean() && clear->get<bool>();
+        proxy->erase(clear);
+        if (should_clear) {
+          proxy->erase("password");
+          return true;
+        }
+      }
+      auto password = proxy->find("password");
+      if (password == proxy->end()) {
+        if (!fallback.empty()) (*proxy)["passwordEnc"] = fallback;
+        return true;
+      }
+      if (!password->is_string()) {
+        error = "proxy password must be a string";
+        return false;
+      }
+      std::string encoded;
+      if (!secrets_ ||
+          !secrets_->encrypt(password->get<std::string>(), &encoded, &error)) {
+        return false;
+      }
+      (*proxy)["passwordEnc"] = std::move(encoded);
+      proxy->erase("password");
+      return true;
+    };
+    bool passwords_ok = true;
+    auto rules_it = payload.find("rules");
+    if (rules_it != payload.end() && rules_it->is_array()) {
+      for (auto& rule : *rules_it) {
+        const std::string id = rule.is_object() ? rule.value("id", std::string()) : std::string();
+        const auto known = existing_passwords.find(id);
+        const std::string fallback =
+            known == existing_passwords.end() ? std::string() : known->second;
+        if (!normalize_proxy(rule, fallback)) {
+          passwords_ok = false;
+          break;
+        }
+      }
+    }
+    if (passwords_ok) {
+      auto default_it = payload.find("default");
+      if (default_it != payload.end() &&
+          !normalize_proxy(*default_it, default_password)) {
+        passwords_ok = false;
+      }
+    }
+    if (!passwords_ok) {
+      send_error(resp, 500,
+                 error.empty() ? "cannot encrypt the proxy password" : error,
+                 "secret_store_failed");
+      return;
+    }
     const auto groups = all_address_groups(store_);
     RoutingConfig config;
-    std::string error;
-    if (!routing_config_from_json(*body, groups, &config, &error)) {
+    if (!routing_config_from_json(payload, groups, &config, &error)) {
       send_error(resp, 400, error, "bad_request");
       return;
     }
@@ -2389,6 +2528,7 @@ void Application::register_routing_routes() {
       send_error(resp, 500, error, "persist_failed");
       return;
     }
+    reload_routing();
     audit_event(store_, req, principal->user, "routing.rules.update", "",
                 std::to_string(config.rules.size()) + " rules");
     send_json(resp, 200, {{"ok", true}, {"routing", routing_config_json(config)}});
@@ -4473,6 +4613,29 @@ int Application::self_check() {
   const auto temp = std::filesystem::temp_directory_path() / ("uvscope-selfcheck-" + random_hex(6));
   std::string error;
   check(ensure_directory(temp, &error), "temporary data directory created");
+
+  // Secret store: round-trip plus the two failure directions that matter.
+  {
+    SecretStore secrets(temp / "secret.key");
+    std::string secret_error;
+    std::string encoded;
+    check(secrets.encrypt("correct horse", &encoded, &secret_error),
+          "secret encrypts");
+    std::string decoded;
+    check(secrets.decrypt(encoded, &decoded, &secret_error) &&
+              decoded == "correct horse",
+          "secret round-trips");
+    std::string tampered = encoded;
+    if (tampered.size() > 6) {
+      char& last = tampered[tampered.size() - 2];
+      last = (last == 'A') ? 'B' : 'A';
+    }
+    check(!secrets.decrypt(tampered, &decoded, &secret_error),
+          "tampered secret is rejected");
+    SecretStore other(temp / "other.key");
+    check(!other.decrypt(encoded, &decoded, &secret_error),
+          "a different key cannot decrypt");
+  }
   Store store;
   check(store.open(temp / "uvscope.db", &error), "SQLite database opens");
   if (store.is_open()) {

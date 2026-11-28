@@ -64,6 +64,7 @@ struct Socks5Manager::Impl {
     explicit Server(Socks5ServerConfig value) : config(std::move(value)) {}
 
     Socks5ServerConfig config;
+    Socks5RouteDecider decider;
 
     mutable std::mutex mutex;
     std::string state = "stopped";
@@ -95,6 +96,7 @@ struct Socks5Manager::Impl {
   };
 
   std::string executable_path;
+  Socks5RouteDecider decider;
   mutable std::mutex map_mutex;
   std::map<std::string, std::shared_ptr<Server>> servers;
 
@@ -317,6 +319,28 @@ struct Socks5Manager::Impl {
     options.allow_connect = true;
     options.allow_bind = true;
     options.allow_udp_associate = true;
+    if (server->decider) {
+      const Socks5RouteDecider decider = server->decider;
+      options.route_target =
+          [decider](const uvcpp::uvcpp_socks5_endpoint& target,
+                    uvcpp::uvcpp_socks5_upstream* upstream) {
+            if (upstream == nullptr) return false;
+            const Socks5RoutePlan plan = decider(target.host, target.port);
+            if (plan.deny) {
+              // An empty host makes the server answer GENERAL_FAILURE; a plain
+              // `false` would dial directly and silently bypass the rule.
+              upstream->host.clear();
+              upstream->port = 0;
+              return true;
+            }
+            if (!plan.upstream) return false;
+            upstream->host = plan.host;
+            upstream->port = plan.port;
+            upstream->username = plan.username;
+            upstream->password = plan.password;
+            return true;
+          };
+    }
     options.handshake_timeout_ms = 30000;
     options.upstream_connect_timeout_ms = 30000;
     options.bind_accept_timeout_ms = 120000;
@@ -405,6 +429,11 @@ Socks5Manager::Socks5Manager(std::string executable_path) : impl_(new Impl()) {
   impl_->executable_path = std::move(executable_path);
 }
 
+void Socks5Manager::set_route_decider(Socks5RouteDecider decider) {
+  std::lock_guard<std::mutex> lock(impl_->map_mutex);
+  impl_->decider = std::move(decider);
+}
+
 Socks5Manager::~Socks5Manager() {
   std::vector<std::shared_ptr<Impl::Server>> all;
   {
@@ -434,7 +463,9 @@ bool Socks5Manager::add_server(const Socks5ServerConfig& config, std::string* er
     if (error) *error = "at most 16 SOCKS5 servers can be configured";
     return false;
   }
-  impl_->servers.emplace(config.id, std::make_shared<Impl::Server>(config));
+  auto server = std::make_shared<Impl::Server>(config);
+  server->decider = impl_->decider;
+  impl_->servers.emplace(config.id, std::move(server));
   return true;
 }
 

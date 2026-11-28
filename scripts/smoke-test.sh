@@ -609,6 +609,7 @@ import http.server
 import json
 import os
 import shutil
+import select
 import signal
 import socket
 import struct
@@ -1401,8 +1402,119 @@ if issued_meta and ca_meta.get("certPath"):
     check(status == 200 and deleted.get("ok") is True,
           f"issued certificate delete failed: {deleted}")
 
-# Address groups and routing rules: the built-in groups are read-only, custom
-# groups round-trip CIDR text, and the matcher follows rule order.
+# Address groups and routing rules: built-in groups are read-only, custom
+# groups round-trip CIDR text, the matcher follows rule order, and a real
+# CONNECT can be chained through an upstream that demands a password.
+class Socks5Upstream:
+    """Minimal RFC 1928/1929 upstream proxy that records what it was asked for."""
+
+    def __init__(self, username, password):
+        self.username = username
+        self.password = password
+        self.records = []
+        self.lock = threading.Lock()
+        self.stop_flag = False
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(8)
+        self.port = self.server.getsockname()[1]
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def close(self):
+        self.stop_flag = True
+        try:
+            self.server.close()
+        except OSError:
+            pass
+
+    def targets(self):
+        with self.lock:
+            return list(self.records)
+
+    def _accept_loop(self):
+        while not self.stop_flag:
+            try:
+                conn, _ = self.server.accept()
+            except OSError:
+                return
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            greeting = recv_exact(conn, 2)
+            if greeting[0] != 5:
+                return
+            methods = recv_exact(conn, greeting[1])
+            if 2 not in methods:
+                conn.sendall(b"\x05\xff")
+                return
+            conn.sendall(b"\x05\x02")
+            auth = recv_exact(conn, 2)
+            user = recv_exact(conn, auth[1])
+            password = recv_exact(conn, recv_exact(conn, 1)[0])
+            if user.decode() != self.username or password.decode() != self.password:
+                conn.sendall(b"\x01\x01")
+                return
+            conn.sendall(b"\x01\x00")
+            request = recv_exact(conn, 4)
+            if request[0] != 5 or request[1] != 1:
+                conn.sendall(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            atyp = request[3]
+            if atyp == 1:
+                host = socket.inet_ntoa(recv_exact(conn, 4))
+            elif atyp == 4:
+                host = socket.inet_ntop(socket.AF_INET6, recv_exact(conn, 16))
+            elif atyp == 3:
+                host = recv_exact(conn, recv_exact(conn, 1)[0]).decode()
+            else:
+                conn.sendall(b"\x05\x08\x00\x01\x00\x00\x00\x00\x00\x00")
+                return
+            port = int.from_bytes(recv_exact(conn, 2), "big")
+            with self.lock:
+                self.records.append({"target": f"{host}:{port}", "username": user.decode()})
+            upstream = socket.create_connection((host, port), timeout=5)
+            conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            Socks5Upstream._splice(conn, upstream)
+        except (OSError, EOFError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _splice(a, b):
+        a.setblocking(False)
+        b.setblocking(False)
+        while True:
+            try:
+                readable, _, _ = select.select([a, b], [], [], 5)
+            except (OSError, ValueError):
+                return
+            if not readable:
+                return
+            for source in readable:
+                target = b if source is a else a
+                try:
+                    data = source.recv(65536)
+                except (BlockingIOError, InterruptedError):
+                    continue
+                except OSError:
+                    return
+                if not data:
+                    return
+                target.sendall(data)
+
+
+upstream = Socks5Upstream("smoke-up", "smoke-up-pass")
+upstream.start()
+
 status, routing = call("GET", "/api/routing")
 check(status == 200 and routing.get("ok") is True, f"routing read failed: {routing}")
 group_ids = {group.get("id") for group in routing.get("groups", [])}
@@ -1412,7 +1524,8 @@ mainland = next((g for g in routing.get("groups", []) if g.get("id") == "mainlan
 check(mainland.get("rangeCount", 0) > 0,
       "the embedded mainland ranges are empty")
 status, created_group = call("POST", "/api/routing/groups", {
-    "name": "smoke-lan", "cidrs": ["10.77.0.0/16", "10.78.0.0/16"],
+    "name": "smoke-lan",
+    "cidrs": ["10.77.0.0/16", "10.78.0.0/16", "127.0.0.1/32"],
 })
 check(status == 200 and created_group.get("ok") is True,
       f"custom address group create failed: {created_group}")
@@ -1440,7 +1553,9 @@ if smoke_group:
     status, private_ip = call("POST", "/api/routing/match", {"address": "172.20.1.1"})
     check(private_ip.get("reason") == "default" and private_ip.get("action") == "direct",
           f"unmatched private address did not use the default action: {private_ip}")
-    status, loopback = call("POST", "/api/routing/match", {"address": "127.0.0.1"})
+    # 127.0.0.2 is inside the built-in loopback group but not in the custom
+    # group, so it exercises "matches a group, matches no rule".
+    status, loopback = call("POST", "/api/routing/match", {"address": "127.0.0.2"})
     check(loopback.get("reason") == "default" and "loopback" in loopback.get("groups", []),
           f"loopback address did not fall through to the default: {loopback}")
 
@@ -1450,21 +1565,105 @@ if smoke_group:
     status, _ = call("DELETE", f"/api/routing/groups/{smoke_group}")
     check(status == 400, "an address group referenced by a rule was deleted")
 
-    # Upstream credentials are not persisted yet; the API must say so instead
-    # of silently dropping the password.
+    # A real CONNECT chained through the upstream; the password supplied to the
+    # rule is stored encrypted and decrypted for the dial.
+    route_port = int(os.environ["SOCKS5_PORT"])
+    status, route_created = call("POST", "/api/socks5/servers", {
+        "name": "smoke-routing", "host": "127.0.0.1",
+        "port": route_port, "start": True,
+    })
+    route_server = route_created.get("server", "")
+    check(status == 200 and bool(route_server),
+          f"routing SOCKS5 server create failed: {route_created}")
+    if route_server:
+        check(wait_socks5(route_server), "routing SOCKS5 server did not start")
+        status, rules = call("PUT", "/api/routing/rules", {
+            "rules": [{
+                "groupId": smoke_group, "action": "proxy",
+                "proxy": {"protocol": "socks5", "host": "127.0.0.1",
+                          "port": upstream.port, "username": "smoke-up",
+                          "password": "smoke-up-pass"},
+            }],
+            "default": {"action": "direct"},
+        })
+        check(status == 200 and rules.get("ok") is True,
+              f"routing rules with an encrypted password failed: {rules}")
+        check(rules.get("routing", {}).get("rules", [{}])[0]
+              .get("proxy", {}).get("hasPassword") is True,
+              "the saved rule does not report hasPassword")
+        try:
+            tunnel = socks5_connect(route_port, "127.0.0.1",
+                                    int(os.environ["TCP_PORT"]))
+            tunnel.sendall(b"routed-chain")
+            reply = recv_exact(tunnel, len(b"echo:routed-chain"))
+            check(reply == b"echo:routed-chain",
+                  f"chained echo mismatch: {reply}")
+            tunnel.close()
+        except (OSError, RuntimeError, EOFError) as error:
+            check(False, f"chained CONNECT failed: {error}")
+        records = upstream.targets()
+        check(any(record["target"].endswith(f":{os.environ['TCP_PORT']}") and
+                  record["username"] == "smoke-up" for record in records),
+              f"the upstream did not see the CONNECT: {records}")
+
+        # Editing the rule without a new password keeps the stored blob.
+        saved_rule = rules.get("routing", {}).get("rules", [{}])[0]
+        status, kept = call("PUT", "/api/routing/rules", {
+            "rules": [{
+                "id": saved_rule.get("id"),
+                "groupId": smoke_group, "action": "proxy",
+                "proxy": {"protocol": "socks5", "host": "127.0.0.1",
+                          "port": upstream.port, "username": "smoke-up"},
+            }],
+            "default": {"action": "direct"},
+        })
+        check(status == 200 and
+              kept.get("routing", {}).get("rules", [{}])[0]
+              .get("proxy", {}).get("hasPassword") is True,
+              f"editing a rule without a password cleared the stored blob: {kept}")
+
+        # An http upstream is not implemented yet; the CONNECT must fail instead
+        # of falling back to a direct dial.
+        status, _ = call("PUT", "/api/routing/rules", {
+            "rules": [{
+                "groupId": smoke_group, "action": "proxy",
+                "proxy": {"protocol": "http", "host": "127.0.0.1",
+                          "port": upstream.port},
+            }],
+            "default": {"action": "direct"},
+        })
+        check(status == 200, "an http upstream rule was rejected")
+        try:
+            socks5_connect(route_port, "127.0.0.1", int(os.environ["TCP_PORT"]))
+            check(False, "an http upstream fell back to a direct dial")
+        except RuntimeError:
+            pass
+        except OSError as error:
+            check(False, f"unexpected error for an http upstream: {error}")
+
+        call("PUT", "/api/routing/rules", {"rules": [], "default": {"action": "direct"}})
+        call("DELETE", f"/api/socks5/servers/{route_server}")
+
+    # The earlier block's "password is rejected" expectation is gone: a
+    # supplied password is now encrypted. A direct client-supplied blob must
+    # still be discarded, so the rule reports hasPassword only when a real
+    # password was supplied.
     status, rejected_proxy = call("PUT", "/api/routing/rules", {
         "rules": [{"groupId": "overseas", "action": "proxy",
                    "proxy": {"protocol": "socks5", "host": "127.0.0.1",
-                             "port": 1080, "password": "x"}}],
+                             "port": 1080, "passwordEnc": "v1:planted"}}],
         "default": {"action": "direct"},
     })
-    check(status == 400 and "password" in rejected_proxy.get("error", ""),
-          f"proxy credentials were accepted: {rejected_proxy}")
+    check(status == 200, f"a planted passwordEnc was rejected: {rejected_proxy}")
+    saved = rejected_proxy.get("routing", {}).get("rules", [{}])[0]
+    check(saved.get("proxy", {}).get("hasPassword") is False,
+          "a client-supplied passwordEnc was stored")
 
     call("PUT", "/api/routing/rules", {"rules": [], "default": {"action": "direct"}})
     status, deleted_group = call("DELETE", f"/api/routing/groups/{smoke_group}")
     check(status == 200 and deleted_group.get("ok") is True,
           f"custom address group delete failed: {deleted_group}")
+upstream.close()
 
 # Virtual terminal: the module is off by default, then a real PTY round-trip.
 status, settings = call("PUT", "/api/settings", {"modules": {"terminal": True}})
