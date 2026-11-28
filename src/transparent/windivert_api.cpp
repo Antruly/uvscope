@@ -173,6 +173,16 @@ bool load_windivert(const std::wstring& explicit_dir, WindivertLibrary* out,
       continue;
     }
     out->module = module;
+    out->open = reinterpret_cast<decltype(out->open)>(
+        GetProcAddress(module, "WinDivertOpen"));
+    out->recv = reinterpret_cast<decltype(out->recv)>(
+        GetProcAddress(module, "WinDivertRecv"));
+    out->send = reinterpret_cast<decltype(out->send)>(
+        GetProcAddress(module, "WinDivertSend"));
+    out->close = reinterpret_cast<decltype(out->close)>(
+        GetProcAddress(module, "WinDivertClose"));
+    out->calc_checksums = reinterpret_cast<decltype(out->calc_checksums)>(
+        GetProcAddress(module, "WinDivertHelperCalcChecksums"));
     out->path = candidate;
     out->version.clear();
     // WinDivert.dll carries no VERSIONINFO; the .sys beside it does ("2.2").

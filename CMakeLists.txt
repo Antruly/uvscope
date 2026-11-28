@@ -240,10 +240,17 @@ if(WIN32)
     src/transparent/main.cpp
     src/transparent/windivert_api.cpp)
   target_include_directories(uvscope-transparent PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/windivert"
+    "${UVCPP_INCLUDE_DIR}"
+    ${UVCPP_LIBUV_INCLUDE_DIRS})
   target_compile_definitions(uvscope-transparent PRIVATE
     UVSCOPE_VERSION="${PROJECT_VERSION}")
-  target_link_libraries(uvscope-transparent PRIVATE version ws2_32)
+  # The relay tunnels through uvscope's SOCKS5 server with libuvcpp, so the
+  # helper links the same SDK as the daemon; WinDivert stays a runtime-only
+  # dependency (third_party/ holds just its header).
+  target_link_libraries(uvscope-transparent PRIVATE version ws2_32 iphlpapi
+    "${UVCPP_LIBRARY}" Threads::Threads)
   if(MINGW)
     # wmain() entry point.
     target_link_options(uvscope-transparent PRIVATE -municode)

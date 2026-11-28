@@ -204,6 +204,27 @@ uvscope-transparent --version
 Windows 测试机已有：`molink.ssvr.top`（Win10，192.168.0.99/192.168.2.252 双网卡），
 可直接跑 M1 的"第二个网段可达"用例。
 
+## 11.1 M1 当前状态（未合并）
+
+M1 的代码已在本地分支实现：WinDivert 抓包线程、SYN 分类（TCP 表反查 PID）、
+正反向 NAT、FlowTable、libuvcpp 中继（SOCKS5 到 uvscope）、启动前 SOCKS5 探测。
+
+已在 Win10 测试机上验证的部分：
+
+- `--run --no-capture`：中继监听可连（`Test-NetConnection` 对 `127.0.0.1` 与
+  局域网地址都成功）；
+- 抓包与分类：`--verbose` 能看到每条 SYN 的 PID 与 `redirect` 决策；
+- 中继的 SOCKS5 探测：uvscope 端点不可用时拒绝启动。
+
+**阻塞点**：改写后的 SYN 通过 `WinDivertSend` 注入（`Outbound=0`）后在 WFP 层
+没有到达本地中继（中继无 accept，应用侧超时）。已排除：校验和（改由驱动重算）、
+目标地址（`127.0.0.1` 与应用源地址都试过）、接口索引（`GetBestInterfaceEx`）、
+优先级（-100）、接收缓冲区长度。下一步需要针对这台 Windows 10 1809 做一次最小
+注入实验（或改用 TUN/其它后端）来确认是环境还是注入标志的问题。
+
+另外：`--exclude-pid` 在 uvscope 重启后会失效，正式版应按镜像名
+（`--exclude-image uvscope.exe`）排除，避免把 uvscope 自己的出站再次捕获。
+
 ## 12. 已知限制
 
 - 需要管理员权限（服务安装一次）；安装包不含驱动，用户需自行安装 WinDivert；
