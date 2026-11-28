@@ -227,6 +227,29 @@ target_compile_definitions(uvscope PRIVATE
   UVSCOPE_GITHUB_OWNER="${UVSCOPE_GITHUB_OWNER}"
   UVSCOPE_GITHUB_REPO="${UVSCOPE_GITHUB_REPO}")
 
+# ---------------------------------------------------------------------------
+# Windows transparent capture helper (M0: driver detection and guidance).
+#
+# The WinDivert user-mode DLL and its kernel driver are installed by the user;
+# nothing here bundles or links them. The helper resolves WinDivert.dll at run
+# time and reports where it looked, so "transparent mode" can stay disabled
+# with an actionable message instead of shipping a driver.
+# ---------------------------------------------------------------------------
+if(WIN32)
+  add_executable(uvscope-transparent
+    src/transparent/main.cpp
+    src/transparent/windivert_api.cpp)
+  target_include_directories(uvscope-transparent PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src")
+  target_compile_definitions(uvscope-transparent PRIVATE
+    UVSCOPE_VERSION="${PROJECT_VERSION}")
+  target_link_libraries(uvscope-transparent PRIVATE version ws2_32)
+  if(MINGW)
+    # wmain() entry point.
+    target_link_options(uvscope-transparent PRIVATE -municode)
+  endif()
+endif()
+
 if(MSVC)
   target_compile_options(uvscope PRIVATE /W4 /permissive-)
 else()
@@ -259,6 +282,9 @@ endif()
 # Windows: bin/uvscope.exe, bin/libuvcpp.dll, web/
 # ---------------------------------------------------------------------------
 install(TARGETS uvscope RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(WIN32)
+  install(TARGETS uvscope-transparent RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
 
 set(UVSCOPE_WEB_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/web/dist")
 if(NOT EXISTS "${UVSCOPE_WEB_SOURCE}/index.html")
