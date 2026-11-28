@@ -8,6 +8,12 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **Windows transparent helper, M0.** A Windows-only `uvscope-transparent.exe` target that
+  locates a user-installed WinDivert 2.2.x: `--check-driver [--probe] [--windivert-dir DIR]`
+  prints every searched path, the version (from the adjacent `.sys`; the DLL has no version
+  resource) and whether the kernel driver can be opened. Nothing is bundled or linked; a missing
+  driver exits 2 with the official download link, and `--probe` distinguishes "not elevated"
+  from "service failed to start".
 - **Rules drive the SOCKS5 server.** Running servers install libuvcpp's `route_target` hook and
   consult the address groups for every CONNECT: a matching `direct` rule keeps the old path, a
   `proxy` rule dials the configured SOCKS5 upstream (libuvcpp 1.12.1). A domain target can only
@@ -24,8 +30,7 @@ All notable changes to uvscope are documented here. The format is based on
   `direct` and an upstream `proxy` (`socks5` or `http`). `POST /api/routing/match` explains the
   decision for a single address, including every group that contains it. The mainland list is
   generated from APNIC delegation data by `scripts/gen-geo-cidrs.py` and embedded at build time;
-  `overseas` is the complement of mainland among public addresses. Upstream proxy credentials are
-  not persisted yet: a rule that carries a password is rejected instead of silently dropping it.
+  `overseas` is the complement of mainland among public addresses.
 
 ## [1.0.2] - 2026-11-08
 
