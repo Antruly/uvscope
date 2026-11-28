@@ -20,6 +20,7 @@
 #include "preview_store.h"
 #include "proxy_manager.h"
 #include "quic_manager.h"
+#include "secret_store.h"
 #include "socks5_manager.h"
 #include "store.h"
 #include "supervisor.h"
@@ -100,6 +101,14 @@ class Application {
   void supervise_socks5(const Socks5ServerConfig& config, bool desired);
   void supervise_terminal(const std::string& id, const std::string& name);
   void unsupervise_terminals();
+  // Address groups and rules are snapshotted so a CONNECT never touches
+  // SQLite; the snapshot is rebuilt whenever the API changes them.
+  struct RoutingSnapshot {
+    std::vector<AddressGroup> groups;
+    RoutingConfig config;
+  };
+  void reload_routing();
+  Socks5RoutePlan route_plan_for(const std::string& host, int port);
 
   AppOptions options_;
   Store store_;
@@ -107,6 +116,9 @@ class Application {
   std::unique_ptr<ProxyManager> proxies_;
   std::unique_ptr<TransportManager> transport_;
   std::unique_ptr<Socks5Manager> socks5_;
+  std::unique_ptr<SecretStore> secrets_;
+  mutable std::mutex routing_mutex_;
+  std::shared_ptr<const RoutingSnapshot> routing_snapshot_;
   std::unique_ptr<TerminalManager> terminal_;
   std::unique_ptr<DownloadManager> downloads_;
   std::unique_ptr<WsManager> ws_;

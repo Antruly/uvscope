@@ -972,7 +972,7 @@ RoutingConfig Store::routing_config() const {
 }
 
 bool Store::save_routing_config(const RoutingConfig& config, std::string* error) {
-  return set_setting("routing.rules", routing_config_json(config).dump(), error);
+  return set_setting("routing.rules", routing_config_storage_json(config).dump(), error);
 }
 
 std::vector<ProxyConfig> Store::proxies() const {
