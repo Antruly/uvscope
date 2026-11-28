@@ -51,7 +51,10 @@ PATCH_DIR="${ROOT_DIR}/patches/upstream"
 shopt -s nullglob
 patches=("${PATCH_DIR}"/0*.patch)
 shopt -u nullglob
-for patch in "${patches[@]}"; do
+# Bash 3.2 (macOS /bin/bash) treats "${arr[@]}" on an empty array as an unbound
+# variable under `set -u`; `${arr[@]+...}` expands to nothing instead. This
+# matters now that no patch is carried.
+for patch in ${patches[@]+"${patches[@]}"}; do
   name="$(basename "${patch}")"
   if git -C "${SRC_DIR}" apply --check "${patch}" >/dev/null 2>&1; then
     git -C "${SRC_DIR}" apply "${patch}"
@@ -135,7 +138,7 @@ cmake -S "${CMAKE_SRC}" -B "${BUILD_DIR}" \
   -DUVCPP_BUILD_EXPAND=OFF \
   -DUVCPP_BUILD_SHARED=ON \
   -DUVCPP_BUILD_STATIC=OFF \
-  "${extra_cmake[@]}"
+  ${extra_cmake[@]+"${extra_cmake[@]}"}
 
 cmake --build "${BUILD_DIR}" -j "${JOBS}"
 cmake --install "${BUILD_DIR}"
