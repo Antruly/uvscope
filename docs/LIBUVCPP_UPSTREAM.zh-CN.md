@@ -1,5 +1,8 @@
 # libuvcpp 上游问题与 PR 方案
 
+> **状态（2026-11-29）**：libuvcpp `v1.12.1` 已发布，`0005` 随上游 PR #119 退役，
+> `patches/upstream/` 不再携带任何补丁；uvscope 要求 SDK ≥ 1.12.1。本文保留为历史记录。
+>
 > **状态（2026-10-21）**：libuvcpp `v1.8.2` 已发布，uvscope 已切换到发布版 SDK，
 > `patches/upstream/` 下的 0001–0004 已删除。1.8.1 收进了 SNI、POSIX 同步 I/O 超时与
 > install 完整性；1.8.2 收进了 SOCKS5 会话统计、TLS 证书链、AF_UNSPEC、总 deadline、
@@ -19,10 +22,13 @@
 | `0003-install-complete.patch` | `cmake --install` 产出可用的 SDK | 已包含于 v1.8.1 |
 | `0004-socks5-proxy-stage.patch` | 区分"连代理失败"与代理应答后的失败（PR #42） | 已包含于 v1.8.2 |
 
-切换后 `scripts/build-libuvcpp.sh` 只克隆发布 tag，再应用 `patches/upstream/0*.patch`；CMake 在
-检测到低于 1.8.2 的 SDK 时直接失败。验证方式仍是 `--self-check` 与 `scripts/smoke-test.sh`。
+切换后 `scripts/build-libuvcpp.sh` 克隆发布 tag（现在默认 `v1.12.1`），`patches/upstream/` 为空；
+CMake 在检测到低于 1.12.1 的 SDK 时直接失败。验证方式仍是 `--self-check` 与
+`scripts/smoke-test.sh`。
 
-## 1.8.2 上继续携带的补丁
+## 已上游化的补丁（0005）
+
+> 该补丁已于 libuvcpp v1.12.1（PR #119）上游化，本仓库已删除。
 
 ### 0005 — WebSocket 客户端握手 Header
 
@@ -35,7 +41,8 @@ Connection / Key / Version / Extensions），没有公开的设置入口，这�
 按名字大小写不敏感地覆盖重复项，并在 `do_handshake()` 组包时逐条追加。
 
 **验证**：smoke 的 WebSocket echo 服务在缺少 `X-Smoke: ok` 时返回 403；带该头时握手成功，
-文本回显、PING/PONG 帧、Close 1000 与删除清理均通过。上游若接受该 API，可删除此补丁。
+文本回显、PING/PONG 帧、Close 1000 与删除清理均通过。该 API 已随 v1.12.1（PR #119）发布，
+补丁已删除。
 
 ---
 
