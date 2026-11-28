@@ -1,8 +1,8 @@
 # Windows 透明代理设计（`uvscope-transparent`）
 
-> 状态：**设计稿**。本文只描述做法，不是已实现的功能。规则引擎已随
-> `feat/address-groups-routing` 落地；本页依赖的 SOCKS5 服务端上游钩子是
-> libuvcpp `Antruly/libuvcpp#121`（`route_target`）。
+> 状态：**M0 已实现**（驱动检测与引导），M1 起是设计。规则引擎已入库，
+> SOCKS5 服务端的 `route_target` 钩子已随 libuvcpp 1.12.1 发布并在 uvscope 中启用。
+> 本节描述的做法是 M1 的目标。
 
 ## 1. 目标
 
@@ -171,9 +171,31 @@ uvscope: uvcpp_socks5_server_options.route_target = [&](target, upstream) {
 
 ## 11. 里程碑与验证
 
+### M0（已实现）：驱动检测与引导
+
+Windows 构建新增独立目标 `uvscope-transparent.exe`（仅 Windows；不链接、不打包
+WinDivert）：
+
+```text
+uvscope-transparent --check-driver [--probe] [--windivert-dir DIR]
+uvscope-transparent --version
+```
+
+- 查找顺序：`--windivert-dir` → exe 同目录 → `%ProgramW6432%\WinDivert` /
+  `%ProgramFiles%\WinDivert` / `%ProgramFiles(x86)%\WinDivert` → 每个 `PATH` 目录；
+  全部打印出来，找不到时给官方下载链接并以退出码 2 结束。
+- 版本取 `WinDivert.dll` 同目录的 `WinDivert64.sys`（DLL 自身没有 VERSIONINFO），
+  实测报告 `2.2`。
+- `--probe` 以管理员身份真正 `WinDivertOpen("false", NETWORK, ...)`：成功退出 0；
+  未提权退出 3 并提示以管理员运行；已提权但服务首次启动失败时提示重试（首次安装
+  存在服务注册与驱动加载的竞态，重试即成功）。
+- 已在 Win10 测试机（`molink.ssvr.top`）验证：无 DLL → 退出 2 并列出搜索路径；
+  放入 WinDivert 2.2.2 → 报告 `version 2.2`；`--probe` 成功（驱动服务 running）。
+
+
 | 阶段 | 内容 | 验证命令 |
 |---|---|---|
-| M0 | 骨架 + 驱动检测 | `uvscope-transparent --check-driver`：未安装返回非 0 且说明原因；安装后打印版本 |
+| M0 | 骨架 + 驱动检测（已实现） | `uvscope-transparent --check-driver`：未安装返回 2 并列出搜索路径；安装后打印版本；`--probe` 返回 0 |
 | M1 | TCP 透明转发（CLI 模式） | Windows 测试机：启动 uvscope + 拦截器，浏览器访问外网，uvscope 的 SOCKS5 会话出现对应 `target`；关闭拦截器后流量恢复直连 |
 | M2 | 服务化 + IPC + UI 开关 | `sc query uvscope-transparent`；uvscope 页面开关后服务状态变化；服务崩溃后 supervisor 拉起 |
 | M3 | 规则联动（1.12.1） | 地址组规则设为"overseas→上游"，`POST /api/routing/match` 与浏览器实际出口一致 |
