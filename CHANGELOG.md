@@ -8,6 +8,16 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **Rules drive the SOCKS5 server.** Running servers install libuvcpp's `route_target` hook and
+  consult the address groups for every CONNECT: a matching `direct` rule keeps the old path, a
+  `proxy` rule dials the configured SOCKS5 upstream (libuvcpp 1.12.1). A domain target can only
+  follow the default action because the rules are address based; isolated child servers keep
+  dialling directly.
+- **Encrypted upstream passwords.** A rule that supplies `password` stores an AES-256-GCM blob
+  (`routing.key` next to the database, 0600 on POSIX) and the API reports only `hasPassword`.
+  Leaving the password empty keeps the stored value; `clearPassword` removes it. An unsupported
+  `http` upstream or an undecryptable blob fails the CONNECT instead of silently dialling direct.
+
 - **Address groups and routing rules** (`/api/routing`, Address Groups page). Built-in
   `mainland` / `overseas` / `loopback` groups are read-only; custom groups hold CIDR text. Rules
   are evaluated top to bottom and the first group containing the destination decides between

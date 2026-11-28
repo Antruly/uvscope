@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -9,6 +10,21 @@
 #include "store.h"
 
 namespace uvscope {
+
+// What the routing rules decide for one CONNECT. `deny` is explicit so an
+// unsupported upstream (an HTTP proxy today) fails the connection instead of
+// silently falling back to a direct dial.
+struct Socks5RoutePlan {
+  bool upstream = false;
+  bool deny = false;
+  std::string host;
+  int port = 0;
+  std::string username;
+  std::string password;
+};
+
+using Socks5RouteDecider =
+    std::function<Socks5RoutePlan(const std::string& host, int port)>;
 
 // SOCKS5 server runtimes. Each running server owns its own libuv loop and
 // thread (uvcpp_socks5_server keeps its loop private), so a slow handshake or
@@ -35,6 +51,10 @@ class Socks5Manager {
   nlohmann::json server_events(const std::string& id, std::uint64_t after,
                                int limit) const;
   nlohmann::json server_sessions(const std::string& id) const;
+
+  // Consulted once per CONNECT. Set it before servers are added; servers
+  // created later copy the current value.
+  void set_route_decider(Socks5RouteDecider decider);
 
  private:
   struct Impl;

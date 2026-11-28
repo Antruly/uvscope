@@ -113,9 +113,8 @@ bool parse_proxy(const nlohmann::json& value, RoutingProxy* out,
   }
   if (value.contains("password")) {
     if (error) {
-      *error =
-          "upstream proxy credentials are not stored yet; "
-          "leave the password out until the client release adds the secret store";
+      // The API layer encrypts a supplied password before it gets here.
+      *error = "plaintext passwords are not stored; encrypt it first";
     }
     return false;
   }
@@ -124,6 +123,7 @@ bool parse_proxy(const nlohmann::json& value, RoutingProxy* out,
   proxy.host = value.value("host", std::string());
   proxy.port = value.value("port", 0);
   proxy.username = value.value("username", std::string());
+  proxy.passwordEnc = value.value("passwordEnc", std::string());
   if (proxy.protocol != "socks5" && proxy.protocol != "http") {
     if (error) *error = "proxy protocol must be socks5 or http";
     return false;
@@ -382,7 +382,34 @@ nlohmann::json routing_proxy_json(const RoutingProxy& proxy) {
   return {{"protocol", proxy.protocol},
           {"host", proxy.host},
           {"port", proxy.port},
-          {"username", proxy.username}};
+          {"username", proxy.username},
+          {"hasPassword", !proxy.passwordEnc.empty()}};
+}
+
+nlohmann::json routing_config_storage_json(const RoutingConfig& config) {
+  nlohmann::json rules = nlohmann::json::array();
+  for (const auto& rule : config.rules) {
+    nlohmann::json entry = {{"id", rule.id},
+                            {"groupId", rule.groupId},
+                            {"action", rule.action}};
+    if (rule.action == "proxy") {
+      entry["proxy"] = {{"protocol", rule.proxy.protocol},
+                        {"host", rule.proxy.host},
+                        {"port", rule.proxy.port},
+                        {"username", rule.proxy.username},
+                        {"passwordEnc", rule.proxy.passwordEnc}};
+    }
+    rules.push_back(std::move(entry));
+  }
+  return {{"rules", rules},
+          {"default",
+           {{"action", config.defaultAction},
+            {"proxy",
+             {{"protocol", config.defaultProxy.protocol},
+              {"host", config.defaultProxy.host},
+              {"port", config.defaultProxy.port},
+              {"username", config.defaultProxy.username},
+              {"passwordEnc", config.defaultProxy.passwordEnc}}}}}};
 }
 
 nlohmann::json address_group_json(const AddressGroup& group) {
