@@ -248,6 +248,25 @@ if(WIN32)
     # wmain() entry point.
     target_link_options(uvscope-transparent PRIVATE -municode)
   endif()
+elseif(UNIX AND NOT APPLE)
+  # Linux has no driver to load: nftables redirects the connections and
+  # SO_ORIGINAL_DST recovers the target, so only the relay and the rule setup
+  # are needed. macOS would need a Network Extension and is not built here.
+  add_executable(uvscope-transparent
+    src/transparent/main_linux.cpp
+    src/transparent/relay.cpp
+    src/transparent/linux_redirect.cpp)
+  target_include_directories(uvscope-transparent PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${UVCPP_INCLUDE_DIR}"
+    ${UVCPP_LIBUV_INCLUDE_DIRS})
+  target_compile_definitions(uvscope-transparent PRIVATE
+    UVSCOPE_VERSION="${PROJECT_VERSION}")
+  target_link_libraries(uvscope-transparent PRIVATE
+    "${UVCPP_LIBRARY}" "${UVSCOPE_LIBUV_LIBRARY}" Threads::Threads)
+  set_target_properties(uvscope-transparent PROPERTIES
+    INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}/uvscope")
+  install(TARGETS uvscope-transparent RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 
 if(MSVC)
