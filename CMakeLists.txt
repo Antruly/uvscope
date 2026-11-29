@@ -284,6 +284,14 @@ endif()
 install(TARGETS uvscope RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 if(WIN32)
   install(TARGETS uvscope-transparent RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+  # WinDivert 2.2.2 (LGPLv3) is redistributed unmodified. The portable archive
+  # carries it under share/uvscope/windivert; the installer copies it to
+  # bin/windivert only when its optional task is selected. The license and the
+  # notice ship with both.
+  install(DIRECTORY packaging/windivert/
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/uvscope/windivert")
+  install(FILES THIRD_PARTY_NOTICES.md
+    DESTINATION "${CMAKE_INSTALL_DATADIR}/uvscope")
 endif()
 
 set(UVSCOPE_WEB_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/web/dist")
