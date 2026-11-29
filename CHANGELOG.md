@@ -8,6 +8,12 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **Windows packages carry WinDivert as an optional component.** The installer gained an
+  unchecked "WinDivert 2.2.2 (LGPLv3)" task, and the portable archive ships the unmodified
+  `WinDivert.dll` / `WinDivert64.sys` with `LICENSE.LGPLv3` under `share/uvscope/windivert`.
+  The helper searches `bin/windivert` and that share directory as well. `THIRD_PARTY_NOTICES.md`
+  records the version, source and license; the LGPLv3 obligations apply whenever the binaries
+  are distributed, whether or not the installer task is selected.
 - **Windows transparent helper, M0.** A Windows-only `uvscope-transparent.exe` target that
   locates a user-installed WinDivert 2.2.x: `--check-driver [--probe] [--windivert-dir DIR]`
   prints every searched path, the version (from the adjacent `.sys`; the DLL has no version

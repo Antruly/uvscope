@@ -36,7 +36,7 @@ uvscope.exe (用户态, 普通权限)
    │  IPC（命名管道，长度前缀 JSON，与现有 child 通道同构）
    ▼
 uvscope-transparent.exe (Windows 服务, LocalSystem)
-   │  WinDivert.dll（运行时加载，用户自行安装）
+   │  WinDivert.dll（运行时加载；安装器可选组件或随 zip 附带）
    ▼
 本地中继监听 127.0.0.1:<ephemeral>  ←── 被改道过来的应用连接
    │  SOCKS5 CONNECT（目标 = 原始目的地址）
@@ -51,17 +51,24 @@ uvscope 的 SOCKS5 服务端（127.0.0.1:1080，规则在这里生效）
 - 服务启动参数由 uvscope 下发：SOCKS5 端口、需要排除的 PID（uvscope 自己）、日志级别；
 - 中继端口由服务自己 `bind(0)` 取，注册到 WinDivert 过滤器里。
 
-## 4. 驱动策略：不打包，运行时加载
+## 4. 驱动策略：随包分发，默认不安装
 
 **只用 WinDivert 2.2.2**（LGPLv3 / GPLv2 双许可）：
 
-- 不随安装包分发 `WinDivert.dll` / `WinDivert64.sys`，也不把我们自己的 `.sys` 放进去；
-- 辅助程序 `LoadLibrary` 查找顺序：exe 同目录 → `%ProgramFiles%\WinDivert` → `PATH`，
-  可用 `--windivert-dir` 覆盖；
-- 找不到 DLL 或首次 `WinDivertOpen` 返回权限/服务错误时，向 uvscope 报告
-  `driver_missing` / `driver_service_failed`，UI 把"透明模式"置灰并给官方下载链接；
-- 首次成功打开时 **WinDivert 自己安装内核服务**（需要管理员，服务已经是 LocalSystem，
-  满足条件）。
+- Windows 包**携带**未修改的 `WinDivert.dll` / `WinDivert64.sys` 与 `LICENSE.LGPLv3`
+  （来源、版本与校验和见 `packaging/windivert/`）；
+- 安装器把它做成**可选组件**，默认不勾选；勾选后复制到 `{app}\bin\windivert`；
+- 便携 zip 把它放在 `share/uvscope/windivert/`，辅助程序同样能找到；
+- 辅助程序 `LoadLibrary` 查找顺序：`--windivert-dir` → exe 同目录 → `exe\windivert`
+  → `exe\..\share\uvscope\windivert` → `%ProgramFiles%\WinDivert` → `PATH`；
+- 找不到 DLL 或打开失败时报告清楚原因，并给官方下载链接；
+- 首次成功打开时 **WinDivert 自己安装内核服务**（需要管理员）。
+
+许可：uvscope 本体是 MIT；WinDivert 按 **LGPLv3** 再分发，动态加载满足重链接条件，
+许可与说明随包附带（`THIRD_PARTY_NOTICES.md` 与 `packaging/windivert/`）。
+**只要分发了这些二进制，LGPLv3 的义务就成立**，与安装时是否勾选无关 —— 勾选只决定
+是否把它们复制进应用目录。上游源码与再分发来源见
+https://github.com/basil00/WinDivert。
 
 不选 NetFilter SDK 的原因：商业授权，且其 demo 驱动有连接数上限（限流后需重启系统）。
 
@@ -173,8 +180,8 @@ uvscope: uvcpp_socks5_server_options.route_target = [&](target, upstream) {
 
 ### M0（已实现）：驱动检测与引导
 
-Windows 构建新增独立目标 `uvscope-transparent.exe`（仅 Windows；不链接、不打包
-WinDivert）：
+Windows 构建新增独立目标 `uvscope-transparent.exe`（仅 Windows；不链接 WinDivert，
+驱动二进制随包分发、安装器默认不安装）：
 
 ```text
 uvscope-transparent --check-driver [--probe] [--windivert-dir DIR]
@@ -206,7 +213,8 @@ Windows 测试机已有：`molink.ssvr.top`（Win10，192.168.0.99/192.168.2.252
 
 ## 12. 已知限制
 
-- 需要管理员权限（服务安装一次）；安装包不含驱动，用户需自行安装 WinDivert；
+- 需要管理员权限（首次使用安装内核服务）；安装器默认不安装 WinDivert，需要勾选
+  可选组件（便携 zip 自带副本，可直接使用）；
 - 杀软/EDR 可能对驱动加载告警，需要在文档里说明；
 - macOS 不在本文范围：透明代理必须用 `NETransparentProxyProvider` 系统扩展，需要
   Developer ID 签名 + 公证 + 用户批准，无法用"装个驱动"的方式解决；
