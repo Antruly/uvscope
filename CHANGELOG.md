@@ -8,6 +8,12 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **Linux transparent capture (TCP).** `uvscope-transparent` now also builds on Linux and
+  redirects TCP with an nftables `nat/output` rule, recovering the original destination with
+  `SO_ORIGINAL_DST` and tunneling through uvscope's SOCKS5 server. `--target CIDR` scopes the
+  rule; uvscope must run under a separate uid (`--uvscope-uid`) unless it lives in another
+  network namespace. `scripts/transparent-smoke.sh` proves the full path in two network
+  namespaces and the CI Linux job runs it with sudo. UDP and IPv6 targets are not covered.
 - **Windows packages carry WinDivert as an optional component.** The installer gained an
   unchecked "WinDivert 2.2.2 (LGPLv3)" task, and the portable archive ships the unmodified
   `WinDivert.dll` / `WinDivert64.sys` with `LICENSE.LGPLv3` under `share/uvscope/windivert`.
