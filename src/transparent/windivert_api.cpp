@@ -62,7 +62,12 @@ std::vector<std::wstring> windivert_candidates(const std::wstring& explicit_dir)
       add_candidate(&out, given);
     }
   }
-  add_candidate(&out, std::filesystem::path(executable_directory()));
+  const std::filesystem::path exe_dir(executable_directory());
+  add_candidate(&out, exe_dir);
+  // Locations the Windows packages use: bin/windivert from the installer task,
+  // share/uvscope/windivert in the portable archive.
+  add_candidate(&out, exe_dir / L"windivert");
+  add_candidate(&out, exe_dir / L".." / L"share" / L"uvscope" / L"windivert");
   for (const wchar_t* name : {L"ProgramW6432", L"ProgramFiles", L"ProgramFiles(x86)"}) {
     const std::wstring base = environment_value(name);
     if (!base.empty()) add_candidate(&out, std::filesystem::path(base) / L"WinDivert");

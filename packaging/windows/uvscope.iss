@@ -39,6 +39,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 Name: "addtopath"; Description: "Add uvscope to the user PATH"; GroupDescription: "Environment:"; Flags: unchecked
+Name: "windivert"; Description: "Install WinDivert 2.2.2 (LGPLv3) - required for transparent capture"; GroupDescription: "Optional components:"; Flags: unchecked
 
 [Files]
 Source: "..\..\stage\bin\*"; DestDir: "{app}\bin"; Flags: ignoreversion recursesubdirs createallsubdirs
@@ -47,6 +48,8 @@ Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "..\..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "cacert.pem"; DestDir: "{app}\bin"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\stage\share\uvscope\windivert\*"; DestDir: "{app}\bin\windivert"; Tasks: windivert; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\uvscope"; Filename: "{app}\bin\{#MyAppExeName}"; IconFilename: "{app}\bin\{#MyAppExeName}"; Parameters: "--open"
