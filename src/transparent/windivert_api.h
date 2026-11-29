@@ -7,6 +7,18 @@
 #include <string>
 #include <vector>
 
+#include "windivert.h"
+
+// windivert.h defines the SAL placeholders away for non-MSVC compilers
+// (__in, __out, ...); libstdc++ uses __out as a parameter name in
+// <bits/stl_algo.h>, so they must not leak into the standard headers.
+#undef __in
+#undef __in_opt
+#undef __out
+#undef __out_opt
+#undef __inout
+#undef __inout_opt
+
 namespace uvscope {
 namespace transparent {
 
@@ -17,6 +29,13 @@ struct WindivertLibrary {
   HMODULE module = nullptr;
   std::wstring path;
   std::string version;
+
+  // Resolved entry points (WinDivert is loaded dynamically, never linked).
+  decltype(&::WinDivertOpen) open = nullptr;
+  decltype(&::WinDivertRecv) recv = nullptr;
+  decltype(&::WinDivertSend) send = nullptr;
+  decltype(&::WinDivertClose) close = nullptr;
+  decltype(&::WinDivertHelperCalcChecksums) calc_checksums = nullptr;
 
   bool loaded() const { return module != nullptr; }
 };
