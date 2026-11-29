@@ -26,7 +26,7 @@ Most tools stop at request/response. uvscope is built around the whole handshake
 - **Local-first** — SQLite, server-side sessions, PBKDF2 password hashing, RBAC and a first-run
   administrator flow. No telemetry, no cloud account, no external database.
 - **One network stack** — every target connection is driven by
-  [libuvcpp](https://github.com/Antruly/libuvcpp) 1.12.1, from socket to UI.
+  [libuvcpp](https://github.com/Antruly/libuvcpp) 1.13.1, from socket to UI.
 - **A UI that keeps context** — collapsible navigation, cached multi-tab workspaces, live
   telemetry and an offline command library built with Vue 3, Pinia and Vite.
 
@@ -125,11 +125,11 @@ cd uvscope
 ./build/uvscope --port 8787 --open
 ```
 
-`build.sh` clones the libuvcpp v1.12.1 release into `.deps/`, applies any patches shipped in
+`build.sh` clones the libuvcpp v1.13.1 release into `.deps/`, applies any patches shipped in
 `patches/upstream/` (none are carried today), builds the frontend, then builds uvscope and runs
 `--self-check`.
 
-If you already have a libuvcpp 1.12.1 SDK:
+If you already have a libuvcpp 1.13.1 SDK:
 
 ```sh
 npm --prefix web ci && npm --prefix web run build

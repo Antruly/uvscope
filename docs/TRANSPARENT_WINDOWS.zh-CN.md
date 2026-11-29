@@ -142,12 +142,14 @@ tcp and not impostor and (
 uvscope: uvcpp_socks5_server_options.route_target = [&](target, upstream) {
   auto decision = route_decide(config, groups, resolve(target));
   if (decision.action != "proxy") return false;       // 直连
-  upstream->host = ...; upstream->port = ...;         // SOCKS5 上游
+  upstream->host = ...; upstream->port = ...;         // SOCKS5 或 HTTP 上游
+  upstream->kind = ...;                               // 默认 SOCKS5
   return true;
 };
 ```
 
-这需要 libuvcpp 1.12.1（PR #121）。在 1.12.1 之前，拦截器可以先用：所有连接直连，
+`route_target` 需要 libuvcpp 1.12.1（PR #121）；HTTP 上游需要 1.13.1（PR #129）。
+更早的 SDK 上，拦截器可以先用：所有连接直连，
 只验证"拦截 + 中继"这条链路本身。
 
 ## 8. UDP 与 DNS（第二阶段）

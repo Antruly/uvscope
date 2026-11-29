@@ -362,11 +362,13 @@ the ordered rule list and the default action. All of it is admin-only (`admin.se
   `password` keeps the stored value for the same rule id, and `clearPassword: true` removes it.
   A client-supplied `passwordEnc` is discarded.
 - Routing is applied by in-process SOCKS5 servers through libuvcpp's `route_target`: a numeric
-  target is matched against the rules and a `direct` decision keeps the old path. Only a SOCKS5
-  upstream is implemented; a rule pointing at an `http` upstream fails the CONNECT instead of
-  falling back to a direct dial. A domain target cannot be matched by address, so it only follows
-  the default action (the proxy still resolves it as `ATYP=DOMAIN`). Isolated (`--socks5-child`)
-  servers do not receive the rules and keep dialling directly.
+  target is matched against the rules and a `direct` decision keeps the old path. A `proxy`
+  rule's `protocol` selects the upstream hop: `socks5` (RFC 1928/1929) or `http` (HTTP CONNECT,
+  optional Basic auth; libuvcpp 1.13.1+). A rule whose endpoint is missing or whose password
+  cannot be decrypted fails the CONNECT instead of falling back to a direct dial. A domain target
+  cannot be matched by address, so it only follows the default action (the proxy still resolves
+  it, as a domain, at the upstream). Isolated (`--socks5-child`) servers do not receive the rules
+  and keep dialling directly.
 - Custom groups are stored as CIDR text in the `routing.groups` setting; rules live in
   `routing.rules`. The rule ids are generated on save and are stable across updates.
 

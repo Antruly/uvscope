@@ -259,12 +259,13 @@ proxies(id PK, name, listen_host, listen_port, target, auto_start, tls, cert_pat
 - Running SOCKS5 servers consume the rules through libuvcpp's `route_target` hook. The handler
   works from an in-memory snapshot rebuilt whenever the API changes a group or a rule, so a
   CONNECT never touches SQLite; numeric targets are matched, a `direct` decision keeps the old
-  path, and a SOCKS5 upstream is dialled through the same client used for outbound probes.
+  path, and a `proxy` decision dials the upstream through the same client used for outbound
+  probes — SOCKS5 by default, or HTTP CONNECT when the rule's `protocol` is `http`.
 - Upstream passwords are stored as AES-256-GCM blobs (`v1:` values, key file `routing.key` next
   to the database) and decrypted only for the dial. The API never returns the plaintext or the
   blob; it reports `hasPassword`. Editing a rule without a new password keeps the stored blob.
-  An unsupported upstream (`http`) or an undecryptable blob fails the CONNECT instead of silently
-  dialling directly. Domain targets only follow the default action; isolated servers do not
+  A malformed upstream or an undecryptable blob fails the CONNECT instead of silently dialling
+  directly. Domain targets only follow the default action; isolated servers do not
   receive the snapshot yet.
 
 ## Response preview safety

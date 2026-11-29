@@ -8,6 +8,10 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **HTTP upstreams in routing rules.** A `proxy` rule's `protocol` may now be `http` as well as
+  `socks5`. The in-process SOCKS5 server dials an HTTP upstream through libuvcpp's
+  `uvcpp_socks5_upstream_kind::HTTP` (CONNECT, optional Basic auth), and the same encrypted
+  password storage and deny-on-error behaviour apply. Requires the libuvcpp 1.13.1 SDK.
 - **Linux transparent capture (TCP).** `uvscope-transparent` now also builds on Linux and
   redirects TCP with an nftables `nat/output` rule, recovering the original destination with
   `SO_ORIGINAL_DST` and tunneling through uvscope's SOCKS5 server. `--target CIDR` scopes the
@@ -28,13 +32,14 @@ All notable changes to uvscope are documented here. The format is based on
   from "service failed to start".
 - **Rules drive the SOCKS5 server.** Running servers install libuvcpp's `route_target` hook and
   consult the address groups for every CONNECT: a matching `direct` rule keeps the old path, a
-  `proxy` rule dials the configured SOCKS5 upstream (libuvcpp 1.12.1). A domain target can only
+  `proxy` rule dials the configured upstream (SOCKS5 by default; HTTP CONNECT with
+  `protocol: http`, libuvcpp 1.13.1). A domain target can only
   follow the default action because the rules are address based; isolated child servers keep
   dialling directly.
 - **Encrypted upstream passwords.** A rule that supplies `password` stores an AES-256-GCM blob
   (`routing.key` next to the database, 0600 on POSIX) and the API reports only `hasPassword`.
-  Leaving the password empty keeps the stored value; `clearPassword` removes it. An unsupported
-  `http` upstream or an undecryptable blob fails the CONNECT instead of silently dialling direct.
+  Leaving the password empty keeps the stored value; `clearPassword` removes it. A malformed
+  upstream or an undecryptable blob fails the CONNECT instead of silently dialling direct.
 
 - **Address groups and routing rules** (`/api/routing`, Address Groups page). Built-in
   `mainland` / `overseas` / `loopback` groups are read-only; custom groups hold CIDR text. Rules

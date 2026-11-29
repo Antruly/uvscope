@@ -75,7 +75,7 @@ const en: Record<string, string> = {
     'Both persist locally. Language follows the browser on first visit; theme can follow the system.',
   'help.note.routing': 'Routing',
   'help.note.routingText':
-    'Address groups are evaluated top to bottom and the first group containing the destination decides. Built-in groups are read-only and shared by every proxy client. Upstream passwords are encrypted at rest and only a SOCKS5 upstream is dialled; unsupported upstreams fail the connection.',
+    'Address groups are evaluated top to bottom and the first group containing the destination decides. Built-in groups are read-only and shared by every proxy client. Upstream passwords are encrypted at rest; a rule dials its SOCKS5 or HTTP CONNECT upstream, and a malformed upstream fails the connection.',
   'help.note.exposure': 'Exposure',
   'help.note.exposureText': 'Bind to 127.0.0.1 unless you have a trusted private network.',
 
@@ -179,7 +179,7 @@ const zh: Record<string, string> = {
   'help.note.languageText': '二者都保存在本地。语言在首次访问时跟随浏览器；主题可跟随系统。',
   'help.note.routing': '路由',
   'help.note.routingText':
-    '地址组自上而下匹配，命中即决定动作。内置地址组只读，所有代理客户端共用。上游密码加密存储；目前只拨 SOCKS5 上游，不支持的上游会直接失败而不是回退直连。',
+    '地址组自上而下匹配，命中即决定动作。内置地址组只读，所有代理客户端共用。上游密码加密存储；规则可以拨 SOCKS5 或 HTTP CONNECT 上游，配置不完整时直接失败而不是回退直连。',
   'help.note.exposure': '暴露面',
   'help.note.exposureText': '除非处于可信私有网络，否则绑定到 127.0.0.1。',
 

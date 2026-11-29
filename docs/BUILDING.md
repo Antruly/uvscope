@@ -12,11 +12,12 @@ Node.js 20+ is required for the frontend.
 
 ## The libuvcpp SDK
 
-uvscope requires the libuvcpp **1.12.1** release SDK. It carries everything the earlier local
+uvscope requires the libuvcpp **1.13.1** release SDK. It carries everything the earlier local
 patches used to add (TLS SNI, POSIX blocking-I/O timeouts, a complete `cmake --install` tree and
 the SOCKS5 proxy failure stage), `uvcpp_web_app::websocket_connect()` (1.9.1), the WebSocket
-client handshake headers (upstreamed in 1.12.1) and the SOCKS5 server `route_target` hook.
-Configure fails early when the detected SDK is older than 1.12.1.
+client handshake headers (upstreamed in 1.12.1), the SOCKS5 server `route_target` hook and its
+HTTP CONNECT upstreams (1.13.1).
+Configure fails early when the detected SDK is older than 1.13.1.
 
 Build the SDK from the release tag:
 
@@ -24,7 +25,7 @@ Build the SDK from the release tag:
 ./scripts/build-libuvcpp.sh
 ```
 
-This clones `v1.12.1` into `.deps/libuvcpp-src`, applies any patches in
+This clones `v1.13.1` into `.deps/libuvcpp-src`, applies any patches in
 [`patches/upstream/`](../patches/upstream/) (none are carried today), builds a lean runtime (HTTP/1.1 + HTTP/2, WebSocket, webapp, SSL, SQLite, WSDL, brotli) and
 installs it to `.deps/libuvcpp`. A cached source
 tree on an older tag is moved to the requested release automatically. Set `LIBUVCPP_TAG=vX.Y.Z` to

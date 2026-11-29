@@ -11,12 +11,15 @@
 
 namespace uvscope {
 
-// What the routing rules decide for one CONNECT. `deny` is explicit so an
-// unsupported upstream (an HTTP proxy today) fails the connection instead of
-// silently falling back to a direct dial.
+// What the routing rules decide for one CONNECT. `deny` is explicit so a
+// malformed upstream (missing host/port, undecryptable password) fails the
+// connection instead of silently falling back to a direct dial. `http` picks
+// the upstream protocol: SOCKS5 by default, HTTP CONNECT when the rule says
+// "http" (libuvcpp 1.13.1+).
 struct Socks5RoutePlan {
   bool upstream = false;
   bool deny = false;
+  bool http = false;
   std::string host;
   int port = 0;
   std::string username;

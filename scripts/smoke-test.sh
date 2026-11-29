@@ -953,6 +953,110 @@ if socks5_server:
     check(curl.returncode == 0,
           f"curl --socks5-hostname failed: {curl.stderr.decode(errors='replace')}")
 
+    # Routing: a rule with protocol=http must dial the HTTP CONNECT upstream.
+    class HttpConnectProxy:
+        def __init__(self):
+            self.targets = []
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.sock.bind(("127.0.0.1", 0))
+            self.port = self.sock.getsockname()[1]
+            self.sock.listen(4)
+            self.thread = threading.Thread(target=self._serve, daemon=True)
+
+        def start(self):
+            self.thread.start()
+
+        def _serve(self):
+            while True:
+                try:
+                    conn, _ = self.sock.accept()
+                except OSError:
+                    return
+                threading.Thread(target=self._handle, args=(conn,),
+                                 daemon=True).start()
+
+        def _handle(self, conn):
+            try:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        conn.close()
+                        return
+                    head += chunk
+                line = head.split(b"\r\n", 1)[0].decode()
+                self.targets.append(line)
+                if not line.startswith("CONNECT "):
+                    conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    conn.close()
+                    return
+                host, port = line.split(" ")[1].rsplit(":", 1)
+                upstream = socket.create_connection((host, int(port)), timeout=5)
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                data = conn.recv(4096)
+                if data:
+                    upstream.sendall(data)
+                reply = upstream.recv(4096)
+                if reply:
+                    conn.sendall(reply)
+                upstream.close()
+                conn.close()
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def close(self):
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+
+    rule_proxy = HttpConnectProxy()
+    rule_proxy.start()
+    group_id = None
+    try:
+        status, created = call("POST", "/api/routing/groups", {
+            "name": "smoke-http-upstream",
+            "description": "smoke: HTTP CONNECT upstream",
+            "cidrs": ["127.0.0.1/32"],
+        })
+        check(status == 200 and created.get("group"),
+              f"routing group create failed: {created}")
+        group_id = (created.get("group") or {}).get("id")
+        status, saved = call("PUT", "/api/routing/rules", {
+            "rules": [{
+                "groupId": group_id,
+                "action": "proxy",
+                "proxy": {"protocol": "http", "host": "127.0.0.1",
+                          "port": rule_proxy.port},
+            }],
+            "default": {"action": "direct"},
+        })
+        check(status == 200 and saved.get("ok") is not False,
+              f"routing rules with an HTTP upstream rejected: {saved}")
+        tunnel = socks5_connect(int(os.environ["SOCKS5_PORT"]), "127.0.0.1",
+                                int(os.environ["TCP_PORT"]))
+        tunnel.sendall(b"via-http-upstream")
+        reply = recv_exact(tunnel, len(b"echo:via-http-upstream"))
+        check(reply == b"echo:via-http-upstream",
+              f"HTTP upstream echo mismatch: {reply}")
+        tunnel.close()
+        deadline = time.time() + 3
+        while time.time() < deadline and not rule_proxy.targets:
+            time.sleep(0.05)
+        expected = f"CONNECT 127.0.0.1:{os.environ['TCP_PORT']} "
+        check(any(item.startswith(expected) for item in rule_proxy.targets),
+              f"HTTP upstream did not see the CONNECT: {rule_proxy.targets}")
+    finally:
+        call("PUT", "/api/routing/rules", {
+            "rules": [], "default": {"action": "direct"}})
+        if group_id:
+            call("DELETE", f"/api/routing/groups/{group_id}")
+        rule_proxy.close()
+
     # Outbound client paths must use the proxy and never fall back to direct.
     proxy = {"host": "127.0.0.1", "port": int(os.environ["SOCKS5_PORT"])}
     status, probed = call("POST", "/api/tcp/probe", {
@@ -1622,8 +1726,9 @@ if smoke_group:
               .get("proxy", {}).get("hasPassword") is True,
               f"editing a rule without a password cleared the stored blob: {kept}")
 
-        # An http upstream is not implemented yet; the CONNECT must fail instead
-        # of falling back to a direct dial.
+        # An http upstream pointing at an endpoint that does not speak HTTP must
+        # fail the CONNECT (any error is acceptable) instead of falling back to a
+        # direct dial. A direct dial would deliver the echo payload.
         status, _ = call("PUT", "/api/routing/rules", {
             "rules": [{
                 "groupId": smoke_group, "action": "proxy",
@@ -1633,13 +1738,22 @@ if smoke_group:
             "default": {"action": "direct"},
         })
         check(status == 200, "an http upstream rule was rejected")
+        direct = False
         try:
-            socks5_connect(route_port, "127.0.0.1", int(os.environ["TCP_PORT"]))
-            check(False, "an http upstream fell back to a direct dial")
-        except RuntimeError:
+            tunnel = socks5_connect(route_port, "127.0.0.1",
+                                    int(os.environ["TCP_PORT"]))
+            tunnel.settimeout(2)
+            try:
+                tunnel.sendall(b"http-upstream-direct")
+                recv_exact(tunnel, len(b"echo:http-upstream-direct"))
+                direct = True
+            except (OSError, EOFError):
+                pass
+            finally:
+                tunnel.close()
+        except (RuntimeError, OSError):
             pass
-        except OSError as error:
-            check(False, f"unexpected error for an http upstream: {error}")
+        check(not direct, "an http upstream fell back to a direct dial")
 
         call("PUT", "/api/routing/rules", {"rules": [], "default": {"action": "direct"}})
         call("DELETE", f"/api/socks5/servers/{route_server}")

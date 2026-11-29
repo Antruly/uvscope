@@ -866,13 +866,16 @@ Socks5RoutePlan Application::route_plan_for(const std::string& host, int port) {
     proxy = snapshot->config.defaultProxy;
   }
 
-  // Only SOCKS5 upstreams exist today. An HTTP upstream must fail loudly: a
-  // quiet direct dial would leak the very traffic the rule wanted proxied.
-  if (proxy.protocol != "socks5" || proxy.host.empty() || proxy.port <= 0) {
+  // Both upstream kinds are supported by libuvcpp 1.13.1+: SOCKS5 and HTTP
+  // CONNECT. Anything else (or a malformed endpoint) must fail loudly: a quiet
+  // direct dial would leak the very traffic the rule wanted proxied.
+  if ((proxy.protocol != "socks5" && proxy.protocol != "http") ||
+      proxy.host.empty() || proxy.port <= 0) {
     plan.deny = true;
     return plan;
   }
   plan.upstream = true;
+  plan.http = proxy.protocol == "http";
   plan.host = proxy.host;
   plan.port = proxy.port;
   plan.username = proxy.username;

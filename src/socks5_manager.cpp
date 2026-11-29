@@ -338,6 +338,9 @@ struct Socks5Manager::Impl {
             upstream->port = plan.port;
             upstream->username = plan.username;
             upstream->password = plan.password;
+            upstream->kind = plan.http
+                                 ? uvcpp::uvcpp_socks5_upstream_kind::HTTP
+                                 : uvcpp::uvcpp_socks5_upstream_kind::SOCKS5;
             return true;
           };
     }
