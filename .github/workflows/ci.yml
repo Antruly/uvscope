@@ -66,6 +66,11 @@ jobs:
         run: bash ./scripts/tls-smoke.sh ./build/uvscope 18830
       - name: End-to-end smoke test
         run: bash ./scripts/smoke-test.sh ./build/uvscope 18787 18788
+      # Two network namespaces + nftables redirect + SO_ORIGINAL_DST. Root is
+      # required for the veth/netns/nft setup; the namespaces keep the rule
+      # away from the runner's own traffic.
+      - name: Transparent capture smoke (Linux, root)
+        run: sudo bash ./scripts/transparent-smoke.sh ./build/uvscope ./build/uvscope-transparent
 
   windows:
     name: Windows x64 (MinGW)
