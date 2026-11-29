@@ -60,7 +60,7 @@ cleanup() {
     done
     kill -9 "${PID}" 2>/dev/null || true
   fi
-  rm -rf "${DATA_DIR}"
+  echo "kept ${DATA_DIR}"
 }
 trap cleanup EXIT
 
@@ -955,8 +955,14 @@ if socks5_server:
 
     # Routing: a rule with protocol=http must dial the HTTP CONNECT upstream.
     class HttpConnectProxy:
-        def __init__(self):
+        def __init__(self, username=None, password=None):
             self.targets = []
+            self.authorized = False
+            self.expected = None
+            if username is not None:
+                token = base64.b64encode(
+                    f"{username}:{password}".encode()).decode()
+                self.expected = f"Proxy-Authorization: Basic {token}"
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.sock.bind(("127.0.0.1", 0))
@@ -987,6 +993,14 @@ if socks5_server:
                     head += chunk
                 line = head.split(b"\r\n", 1)[0].decode()
                 self.targets.append(line)
+                if self.expected is not None:
+                    if self.expected.encode() not in head:
+                        conn.sendall(
+                            b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                            b"Proxy-Authenticate: Basic realm=\"smoke\"\r\n\r\n")
+                        conn.close()
+                        return
+                    self.authorized = True
                 if not line.startswith("CONNECT "):
                     conn.sendall(b"HTTP/1.1 400 Bad Request\r\n\r\n")
                     conn.close()
@@ -1014,7 +1028,8 @@ if socks5_server:
             except OSError:
                 pass
 
-    rule_proxy = HttpConnectProxy()
+    import base64 as _base64  # noqa: F401 - the proxy stub needs it above
+    rule_proxy = HttpConnectProxy("smoke-http", "smoke-http-pass")
     rule_proxy.start()
     group_id = None
     try:
@@ -1031,7 +1046,9 @@ if socks5_server:
                 "groupId": group_id,
                 "action": "proxy",
                 "proxy": {"protocol": "http", "host": "127.0.0.1",
-                          "port": rule_proxy.port},
+                          "port": rule_proxy.port,
+                          "username": "smoke-http",
+                          "password": "smoke-http-pass"},
             }],
             "default": {"action": "direct"},
         })
@@ -1050,6 +1067,8 @@ if socks5_server:
         expected = f"CONNECT 127.0.0.1:{os.environ['TCP_PORT']} "
         check(any(item.startswith(expected) for item in rule_proxy.targets),
               f"HTTP upstream did not see the CONNECT: {rule_proxy.targets}")
+        check(rule_proxy.authorized,
+              "HTTP upstream did not receive the encrypted rule password")
     finally:
         call("PUT", "/api/routing/rules", {
             "rules": [], "default": {"action": "direct"}})
