@@ -249,10 +249,11 @@ void Capture::process(unsigned char* packet, UINT length,
     }
     // Forward: destination becomes loopback and the relay port; the source
     // address/port are preserved so the relay sees the application.
-    ip->DstAddr = htonl(0x7f000001u);
+    ip->DstAddr = ip->SrcAddr;
     tcp->DstPort = htons(config_.relay_port);
-    address.Outbound = 0;
+    address.Outbound = 1;   // send it; the loopback path delivers to the relay
     address.Loopback = 1;
+    address.Impostor = 1;   // never re-captured by our own filter
     address.Network.IfIdx = interface_index_for(ip->DstAddr);
     address.Network.SubIfIdx = 0;
     // Let the driver recalculate the checksums: a set flag tells it to trust
