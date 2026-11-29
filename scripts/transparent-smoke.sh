@@ -28,6 +28,10 @@ if [[ "$(id -u)" != "0" ]]; then
   exit 1
 fi
 
+if ! command -v nft >/dev/null 2>&1; then
+  apt-get update -qq && apt-get install -y -qq nftables >/dev/null
+fi
+
 TMP="$(mktemp -d /tmp/uvscope-transparent.XXXXXX)"
 BPID=""
 UVPID=""
