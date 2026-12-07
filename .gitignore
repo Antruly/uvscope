@@ -17,6 +17,7 @@ dist/
 
 # Frontend
 web/node_modules/
+tools/browser-agent/node_modules/
 web/dist/
 web/.vite/
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=code-server for the uvscope desktop VS Code app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/opt/code-server/bin/code-server --config %h/.config/code-server/config.yaml --disable-telemetry --disable-update-check --trusted-origins "*"
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

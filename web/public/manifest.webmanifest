@@ -1,0 +1,25 @@
+{
+  "name": "uvscope Desktop",
+  "short_name": "uvscope",
+  "description": "uvscope desktop shell and multi-protocol workbench.",
+  "start_url": "/desktop",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#05080d",
+  "theme_color": "#080b11",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icons/uvscope-256.png",
+      "sizes": "256x256",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/uvscope-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}

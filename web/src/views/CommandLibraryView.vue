@@ -56,7 +56,7 @@ const form = ref({
 })
 
 const isAdmin = computed(() => auth.user?.role === 'admin')
-const canOperate = computed(() => auth.user?.role === 'admin' || auth.user?.role === 'operator')
+const canOperate = computed(() => auth.canUseTerminal)
 let searchTimer: number | undefined
 
 function commandName(command: CommandEntry) {

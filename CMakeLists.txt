@@ -104,6 +104,23 @@ endif()
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
+# Multiarch OpenSSL installs keep configuration.h under
+# <include>/<arch>/openssl, while the imported target only adds <include>.
+# Without the multiarch directory a newer system OpenSSL header can be mixed
+# with the selected OpenSSL version and fail with an API-compat error.
+if(OPENSSL_INCLUDE_DIR AND CMAKE_LIBRARY_ARCHITECTURE)
+  if(EXISTS "${OPENSSL_INCLUDE_DIR}/${CMAKE_LIBRARY_ARCHITECTURE}/openssl/configuration.h")
+    include_directories(SYSTEM "${OPENSSL_INCLUDE_DIR}/${CMAKE_LIBRARY_ARCHITECTURE}")
+  endif()
+endif()
+
+# The libuvcpp SDK can enable permessage-deflate, whose public headers include
+# <zlib.h>. Prefer the bundled development headers when the system package is
+# not installed.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.deps/devdeps/usr/include/zlib.h")
+  include_directories(SYSTEM "${CMAKE_CURRENT_SOURCE_DIR}/.deps/devdeps/usr/include")
+endif()
+
 # libuv headers are needed by libuvcpp's inline/public headers. Link libuvcpp,
 # not a second libuv: the daemon must use exactly the event loop the framework
 # was built against.
@@ -153,11 +170,14 @@ set(UVSCOPE_SOURCES
   src/command_seed.cpp
   src/crypto.cpp
   src/download_manager.cpp
+  src/files_manager.cpp
+  src/firewall.cpp
   src/http_probe.cpp
   src/ipc.cpp
   src/listener_child.cpp
   src/net_probe.cpp
   src/preview_store.cpp
+  src/process_manager.cpp
   src/quic_manager.cpp
   src/proxy_manager.cpp
   src/proxy_child.cpp

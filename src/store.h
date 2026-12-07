@@ -21,6 +21,12 @@ struct User {
   bool enabled = true;
   std::string created_at;
   std::string last_login;
+  // Per-user capability overrides. An absent key falls back to the role
+  // default; only capability keys listed in capability_valid() are accepted.
+  std::map<std::string, bool> permissions;
+  // Explicit filesystem roots for the file manager. Empty for an administrator
+  // means "unrestricted"; empty for any other role means "no file access".
+  std::vector<std::string> file_roots;
 };
 
 struct Session {
@@ -205,6 +211,11 @@ class Store {
   bool update_user(std::int64_t id, const std::optional<std::string>& role,
                    const std::optional<bool>& enabled,
                    const std::optional<std::string>& new_password, std::string* error);
+  // Replace the stored capability overrides and file roots. `permissions` must
+  // be an object of capability -> bool; `file_roots` must be an array of
+  // absolute path strings (an empty array clears the explicit roots).
+  bool set_user_access(std::int64_t id, const nlohmann::json& permissions,
+                       const nlohmann::json& file_roots, std::string* error);
   bool delete_user(std::int64_t id, std::string* error);
   bool change_password(std::int64_t user_id, const std::string& new_password,
                        std::string* error);
@@ -276,5 +287,14 @@ class Store {
 const char* role_permission_summary(const std::string& role);
 bool role_valid(const std::string& role);
 bool role_can(const std::string& role, const std::string& permission);
+
+// Desktop/file capabilities that may be overridden per user.
+bool capability_valid(const std::string& permission);
+bool capability_default(const std::string& role, const std::string& permission);
+// Effective permission: per-user override, then capability default, then the
+// legacy role matrix for permissions that predate capabilities.
+bool user_can(const User& user, const std::string& permission);
+nlohmann::json capability_effective_json(const User& user);
+std::vector<std::string> capability_keys();
 
 }  // namespace uvscope

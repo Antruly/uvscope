@@ -8,6 +8,46 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **Web desktop shell.** A full-screen `/desktop` route with a window manager, taskbar,
+  start menu, wallpaper presets/uploads, PWA metadata and a mobile full-screen app mode.
+  Open windows and their positions are restored per user on the next visit. Existing
+  workbench views are registered as desktop apps; the terminal app reuses the existing
+  PTY/ConPTY sessions and WebSocket stream.
+- **Per-user desktop and file capabilities.** `desktop.use`, `terminal.use`, `files.read`,
+  `files.write`, `files.delete`, `process.read`, `process.kill`, `browser.use` and
+  `vscode.use` can override role defaults. Administrators can also assign per-user
+  filesystem roots; an administrator with no roots is unrestricted, any other account
+  with no roots has no file access.
+- **File manager API and app.** List/read/write/mkdir/rename, chunked upload, streaming
+  download, a per-user recycle bin, conflict detection with SHA-256 and audit entries for
+  destructive operations. The desktop Files app includes a text editor, image preview,
+  directory navigation and mobile layouts.
+- **Task manager.** Cross-platform process sampling (Linux `/proc`, Windows Toolhelp/PSAPI),
+  CPU/memory metrics, search/sort/auto-refresh and a permission-gated end-process action.
+  PID 1, PID 4 and the daemon itself are protected; kills are audited.
+- **Host-side browser app.** A Playwright-driven browser agent streams pages over CDP
+  screencast to the desktop Browser app. The agent binds to loopback, validates a shared
+  token and is exposed through uvscope's TLS reverse proxy; mouse, keyboard, wheel and
+  multi-touch input are forwarded. It supports same-tab and new-tab links, host-side
+  downloads (served back through the agent), bookmarks, a configurable homepage and
+  download directory, and per-user session persistence. Chrome can be selected through
+  `UVSCOPE_BROWSER_EXECUTABLE` for H.264/AAC video playback. Pages use the host's DNS,
+  intranet routes and network.
+- **VS Code app.** The desktop embeds code-server (full VS Code) through an HTTPS iframe;
+  code-server terminates TLS directly on `8446` and the app auto-signs in with the password
+  from its config via the authenticated `GET /api/vscode/status` route. Windows hosts can run
+  code-server in WSL2. The setup units live under `tools/desktop-services/`.
+- **One live workbench session per account.** Signing in invalidates the previous session
+  cookie; the desktop and browser session state is stored per user and taken over by the
+  newest sign-in.
+- **Guided TLS for reverse proxies.** The proxy editor can import a certificate/key pair without
+  leaving the gateway, reuse the workbench's own `--tls-cert` / `--tls-key` with one click, and
+  still select any certificate from the managed vault. `GET /api/tls/workbench` exposes only the
+  local paths and public certificate metadata; key material is never returned.
+- **Host firewall helper.** `GET /api/firewall` detects ufw or firewalld, and
+  `POST /api/firewall/allow` adds a TCP allow rule for a listener port. Without non-interactive
+  sudo the response includes the exact command for the operator to run; no shell is used and
+  every attempt is audited.
 - **Linux transparent capture (TCP).** `uvscope-transparent` now also builds on Linux and
   redirects TCP with an nftables `nat/output` rule, recovering the original destination with
   `SO_ORIGINAL_DST` and tunneling through uvscope's SOCKS5 server. `--target CIDR` scopes the
