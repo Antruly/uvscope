@@ -238,10 +238,10 @@ nlohmann::json ProcessManager::snapshot(std::string* error) {
     if (error) *error = "could not enumerate processes";
     return system;
   }
-  PROCESSENTRY32 entry{};
+  PROCESSENTRY32W entry{};
   entry.dwSize = sizeof(entry);
   int count = 0;
-  if (Process32First(snapshot, &entry)) {
+  if (Process32FirstW(snapshot, &entry)) {
     do {
       if (count++ >= 5000) break;
       const int pid = static_cast<int>(entry.th32ProcessID);
@@ -297,7 +297,7 @@ nlohmann::json ProcessManager::snapshot(std::string* error) {
                            {"threads", static_cast<int>(entry.cntThreads)},
                            {"command", command},
                            {"startedAt", started}});
-    } while (Process32Next(snapshot, &entry));
+    } while (Process32NextW(snapshot, &entry));
   }
   CloseHandle(snapshot);
   system["processCount"] = count;
