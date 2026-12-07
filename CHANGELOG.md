@@ -33,8 +33,10 @@ All notable changes to uvscope are documented here. The format is based on
   download directory, and per-user session persistence. Chrome can be selected through
   `UVSCOPE_BROWSER_EXECUTABLE` for H.264/AAC video playback. Pages use the host's DNS,
   intranet routes and network.
-- **VS Code app.** The desktop embeds code-server (full VS Code) through an HTTPS iframe; Windows
-  hosts can run code-server in WSL2. The setup units live under `tools/desktop-services/`.
+- **VS Code app.** The desktop embeds code-server (full VS Code) through an HTTPS iframe;
+  code-server terminates TLS directly on `8446` and the app auto-signs in with the password
+  from its config via the authenticated `GET /api/vscode/status` route. Windows hosts can run
+  code-server in WSL2. The setup units live under `tools/desktop-services/`.
 - **One live workbench session per account.** Signing in invalidates the previous session
   cookie; the desktop and browser session state is stored per user and taken over by the
   newest sign-in.
@@ -46,6 +48,41 @@ All notable changes to uvscope are documented here. The format is based on
   `POST /api/firewall/allow` adds a TCP allow rule for a listener port. Without non-interactive
   sudo the response includes the exact command for the operator to run; no shell is used and
   every attempt is audited.
+- **Linux transparent capture (TCP).** `uvscope-transparent` now also builds on Linux and
+  redirects TCP with an nftables `nat/output` rule, recovering the original destination with
+  `SO_ORIGINAL_DST` and tunneling through uvscope's SOCKS5 server. `--target CIDR` scopes the
+  rule; uvscope must run under a separate uid (`--uvscope-uid`) unless it lives in another
+  network namespace. `scripts/transparent-smoke.sh` proves the full path in two network
+  namespaces and the CI Linux job runs it with sudo. UDP and IPv6 targets are not covered.
+- **Windows packages carry WinDivert as an optional component.** The installer gained an
+  unchecked "WinDivert 2.2.2 (LGPLv3)" task, and the portable archive ships the unmodified
+  `WinDivert.dll` / `WinDivert64.sys` with `LICENSE.LGPLv3` under `share/uvscope/windivert`.
+  The helper searches `bin/windivert` and that share directory as well. `THIRD_PARTY_NOTICES.md`
+  records the version, source and license; the LGPLv3 obligations apply whenever the binaries
+  are distributed, whether or not the installer task is selected.
+- **Windows transparent helper, M0.** A Windows-only `uvscope-transparent.exe` target that
+  locates a user-installed WinDivert 2.2.x: `--check-driver [--probe] [--windivert-dir DIR]`
+  prints every searched path, the version (from the adjacent `.sys`; the DLL has no version
+  resource) and whether the kernel driver can be opened. Nothing is bundled or linked; a missing
+  driver exits 2 with the official download link, and `--probe` distinguishes "not elevated"
+  from "service failed to start".
+- **Rules drive the SOCKS5 server.** Running servers install libuvcpp's `route_target` hook and
+  consult the address groups for every CONNECT: a matching `direct` rule keeps the old path, a
+  `proxy` rule dials the configured SOCKS5 upstream (libuvcpp 1.12.1). A domain target can only
+  follow the default action because the rules are address based; isolated child servers keep
+  dialling directly.
+- **Encrypted upstream passwords.** A rule that supplies `password` stores an AES-256-GCM blob
+  (`routing.key` next to the database, 0600 on POSIX) and the API reports only `hasPassword`.
+  Leaving the password empty keeps the stored value; `clearPassword` removes it. An unsupported
+  `http` upstream or an undecryptable blob fails the CONNECT instead of silently dialling direct.
+
+- **Address groups and routing rules** (`/api/routing`, Address Groups page). Built-in
+  `mainland` / `overseas` / `loopback` groups are read-only; custom groups hold CIDR text. Rules
+  are evaluated top to bottom and the first group containing the destination decides between
+  `direct` and an upstream `proxy` (`socks5` or `http`). `POST /api/routing/match` explains the
+  decision for a single address, including every group that contains it. The mainland list is
+  generated from APNIC delegation data by `scripts/gen-geo-cidrs.py` and embedded at build time;
+  `overseas` is the complement of mainland among public addresses.
 
 ## [1.0.2] - 2026-11-08
 

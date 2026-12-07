@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build git curl \
             libuv1-dev zlib1g-dev libssl-dev libsqlite3-dev
-      - name: Build libuvcpp 1.9.1 SDK
+      - name: Build libuvcpp 1.12.1 SDK
         run: bash ./scripts/build-libuvcpp.sh .deps/libuvcpp-src .deps/libuvcpp
       - name: Configure uvscope
         run: |
@@ -66,6 +66,11 @@ jobs:
         run: bash ./scripts/tls-smoke.sh ./build/uvscope 18830
       - name: End-to-end smoke test
         run: bash ./scripts/smoke-test.sh ./build/uvscope 18787 18788
+      # Two network namespaces + nftables redirect + SO_ORIGINAL_DST. Root is
+      # required for the veth/netns/nft setup; the namespaces keep the rule
+      # away from the runner's own traffic.
+      - name: Transparent capture smoke (Linux, root)
+        run: sudo bash ./scripts/transparent-smoke.sh ./build/uvscope ./build/uvscope-transparent
 
   windows:
     name: Windows x64 (MinGW)
@@ -271,7 +276,7 @@ jobs:
           path: web/dist
       - name: Install build dependencies
         run: brew install cmake ninja libuv openssl@3 sqlite
-      - name: Build libuvcpp 1.9.1 SDK
+      - name: Build libuvcpp 1.12.1 SDK
         run: |
           export OPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
           export CMAKE_PREFIX_PATH="$OPENSSL_ROOT_DIR"

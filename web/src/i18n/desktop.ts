@@ -13,6 +13,9 @@ const en: Record<string, string> = {
   'desktop.exitFullscreen': 'Exit fullscreen',
   'desktop.fullscreenFailed': 'Fullscreen is not available in this browser.',
   'desktop.loadingApp': 'Opening app…',
+  'desktop.noAccess.title': 'Desktop access required',
+  'desktop.noAccess.body': 'An administrator has not granted this account desktop access.',
+  'desktop.noAccess.back': 'Back to workbench',
   'desktop.retry': 'Retry',
   'desktop.mobile.hint': 'Tap an app to open it. Use the dock to switch apps or return home.',
 
@@ -102,6 +105,9 @@ const zh: Record<string, string> = {
   'desktop.exitFullscreen': '退出全屏',
   'desktop.fullscreenFailed': '当前浏览器不支持全屏。',
   'desktop.loadingApp': '正在打开应用…',
+  'desktop.noAccess.title': '需要桌面权限',
+  'desktop.noAccess.body': '管理员还没有给这个账号开放桌面权限。',
+  'desktop.noAccess.back': '返回工作台',
   'desktop.retry': '重试',
   'desktop.mobile.hint': '点按应用打开；使用底部 Dock 切换应用或回到桌面。',
 

@@ -262,8 +262,11 @@ bool build_leaf(const NormalizedInput& input, int days, X509* issuer,
     if (error) *error = "could not set the certificate subject";
     return false;
   }
-  X509_set_issuer_name(cert.get(), issuer != nullptr ? X509_get_subject_name(issuer)
-                                                     : cert_name.get());
+  X509_set_issuer_name(
+      cert.get(),
+      issuer != nullptr
+          ? const_cast<struct X509_name_st*>(X509_get0_subject_name(issuer))
+          : cert_name.get());
 
   X509V3_CTX ctx;
   X509V3_set_ctx_nodb(&ctx);

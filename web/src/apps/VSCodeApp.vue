@@ -1,19 +1,35 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, nextTick, onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
+import { errorMessage, get } from '../api'
 import { useDesktopStore } from '../stores/desktop'
 import { useI18nStore } from '../stores/i18n'
 
 defineOptions({ name: 'VSCodeApp' })
+
+interface VSCodeStatus {
+  ok: boolean
+  available: boolean
+  hashedPassword?: boolean
+  url: string
+  password: string
+  configPath?: string
+}
 
 const desktop = useDesktopStore()
 const i18n = useI18nStore()
 const t = i18n.t
 
 const frame = ref<HTMLIFrameElement | null>(null)
+const loginForm = ref<HTMLFormElement | null>(null)
 const loaded = ref(false)
 const reloadKey = ref(0)
 const showHint = ref(true)
+const frameUrl = ref('')
+const frameSrc = ref('')
+const password = ref('')
+const autoLogin = ref(false)
+const statusError = ref('')
 
 function hostBase() {
   const host = window.location.host
@@ -25,22 +41,44 @@ function hostBase() {
   return colon >= 0 ? host.slice(0, colon) : host
 }
 
-const url = computed(() => `https://${hostBase()}:8446/`)
+const fallbackUrl = computed(() => `https://${hostBase()}:8446/`)
+const loginAction = computed(() =>
+  `${frameUrl.value.endsWith('/') ? frameUrl.value : `${frameUrl.value}/`}login`,
+)
+
+function submitLogin() {
+  if (!password.value) return
+  void nextTick(() => loginForm.value?.submit())
+}
 
 function reload() {
   loaded.value = false
   reloadKey.value += 1
+  frameSrc.value = frameUrl.value
+  if (autoLogin.value) submitLogin()
 }
 
 function openExternal() {
-  window.open(url.value, '_blank', 'noopener,noreferrer')
+  window.open(frameUrl.value || fallbackUrl.value, '_blank', 'noopener,noreferrer')
 }
 
 function onLoad() {
   loaded.value = true
 }
 
-onMounted(() => {
+onMounted(async () => {
+  frameUrl.value = fallbackUrl.value
+  frameSrc.value = frameUrl.value
+  try {
+    const response = await get<VSCodeStatus>('/api/vscode/status')
+    frameUrl.value = response.url || fallbackUrl.value
+    frameSrc.value = frameUrl.value
+    password.value = response.password || ''
+    autoLogin.value = Boolean(response.available && response.password)
+    if (autoLogin.value) submitLogin()
+  } catch (error) {
+    statusError.value = errorMessage(error)
+  }
   window.setTimeout(() => {
     showHint.value = false
   }, 15000)
@@ -63,7 +101,7 @@ onMounted(() => {
         <span>{{ t('vscode.openExternal') }}</span>
       </button>
       <span class="vscode__spacer" />
-      <span class="vscode__url">{{ url }}</span>
+      <span class="vscode__url">{{ frameUrl }}</span>
     </div>
 
     <div v-if="desktop.isMobile" class="vscode__mobile">
@@ -77,24 +115,36 @@ onMounted(() => {
     <div class="vscode__stage">
       <iframe
         ref="frame"
+        name="vscode-frame"
         :key="reloadKey"
-        :src="url"
+        :src="frameSrc"
         class="vscode__frame"
         :title="t('vscode.title')"
         allow="clipboard-read; clipboard-write; fullscreen"
         referrerpolicy="no-referrer"
         @load="onLoad"
       />
+      <form
+        ref="loginForm"
+        class="vscode__login-form"
+        :action="loginAction"
+        method="post"
+        target="vscode-frame"
+      >
+        <input type="hidden" name="password" :value="password" />
+        <input type="hidden" name="base" value="." />
+        <input type="hidden" name="href" value="" />
+      </form>
       <div v-if="!loaded && !desktop.isMobile" class="vscode__loading">
         <span class="vscode__spinner" />
         <p>{{ t('vscode.loading') }}</p>
-        <small>{{ t('vscode.loadingHint') }}</small>
+        <small>{{ statusError || t('vscode.loadingHint') }}</small>
       </div>
     </div>
 
     <div v-if="showHint" class="vscode__hint">
       <Icon name="lock" :size="14" />
-      <span>{{ t('vscode.passwordHint') }}</span>
+      <span>{{ autoLogin ? t('vscode.autoLogin') : t('vscode.passwordHint') }}</span>
     </div>
   </div>
 </template>
@@ -165,6 +215,10 @@ onMounted(() => {
   flex: 1;
   min-height: 0;
   background: #0b0f16;
+}
+
+.vscode__login-form {
+  display: none;
 }
 
 .vscode__frame {

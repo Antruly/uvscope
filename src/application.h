@@ -22,6 +22,7 @@
 #include "process_manager.h"
 #include "proxy_manager.h"
 #include "quic_manager.h"
+#include "secret_store.h"
 #include "socks5_manager.h"
 #include "store.h"
 #include "supervisor.h"
@@ -77,10 +78,12 @@ class Application {
   void register_dashboard_routes();
   void register_debug_routes();
   void register_socks5_routes();
+  void register_routing_routes();
   void register_terminal_routes();
   void register_file_routes();
   void register_process_routes();
   void register_browser_routes();
+  void register_vscode_routes();
   void register_ws_routes();
   void register_quic_routes();
   void register_certificate_routes();
@@ -104,6 +107,14 @@ class Application {
   void supervise_socks5(const Socks5ServerConfig& config, bool desired);
   void supervise_terminal(const std::string& id, const std::string& name);
   void unsupervise_terminals();
+  // Address groups and rules are snapshotted so a CONNECT never touches
+  // SQLite; the snapshot is rebuilt whenever the API changes them.
+  struct RoutingSnapshot {
+    std::vector<AddressGroup> groups;
+    RoutingConfig config;
+  };
+  void reload_routing();
+  Socks5RoutePlan route_plan_for(const std::string& host, int port);
 
   AppOptions options_;
   Store store_;
@@ -111,6 +122,9 @@ class Application {
   std::unique_ptr<ProxyManager> proxies_;
   std::unique_ptr<TransportManager> transport_;
   std::unique_ptr<Socks5Manager> socks5_;
+  std::unique_ptr<SecretStore> secrets_;
+  mutable std::mutex routing_mutex_;
+  std::shared_ptr<const RoutingSnapshot> routing_snapshot_;
   std::unique_ptr<TerminalManager> terminal_;
   std::unique_ptr<FilesManager> files_;
   std::unique_ptr<ProcessManager> process_manager_;

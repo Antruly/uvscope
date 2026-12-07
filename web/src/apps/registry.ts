@@ -191,6 +191,7 @@ export const DESKTOP_APPS: DesktopApp[] = [
     defaultSize: { w: 1080, h: 720 },
     accent: '#f0b35c',
     singleInstance: true,
+    pinned: true,
     bare: true,
   },
   {

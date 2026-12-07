@@ -22,8 +22,9 @@ import access from './i18n/access'
 import tasks from './i18n/tasks'
 import browser from './i18n/browser'
 import vscode from './i18n/vscode'
+import routing from './i18n/routing'
 
-const fragments = [http, ws, transport, soap, tls, proxy, users, settings, dashboard, about, help, listeners, socks5, terminal, desktop, files, access, tasks, browser, vscode]
+const fragments = [http, ws, transport, soap, tls, proxy, users, settings, dashboard, about, help, listeners, socks5, terminal, routing, desktop, files, access, tasks, browser, vscode]
 
 const en: Dictionary = {
   'app.warming': 'Warming up the protocol workbench',
