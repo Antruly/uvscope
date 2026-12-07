@@ -6,6 +6,9 @@ export interface User {
   enabled: boolean
   createdAt: string
   lastLogin: string
+  permissions?: Record<string, boolean>
+  permissionOverrides?: Record<string, boolean>
+  fileRoots?: string[]
 }
 
 export type ModuleMap = Record<'http' | 'websocket' | 'tcpudp' | 'soap' | 'tls' | 'proxy' | 'terminal', boolean>
@@ -111,6 +114,43 @@ export interface AuditEntry {
 export interface ProxyUpstream {
   url: string
   weight: number
+}
+
+export interface ManagedCertificate {
+  id: string
+  name: string
+  certPath: string
+  keyPath: string
+  notAfter: string
+  subject?: string
+  source?: string
+}
+
+export interface WorkbenchCertificate {
+  ok: boolean
+  available: boolean
+  source?: string
+  name?: string
+  certPath?: string
+  keyPath?: string
+  subject?: string
+  notAfter?: string
+  certificate?: CertificateInfo
+}
+
+export interface FirewallStatus {
+  ok: boolean
+  supported: boolean
+  tool?: string
+  enabled?: boolean
+  error?: string
+}
+
+export interface FirewallAllowResult extends FirewallStatus {
+  applied?: boolean
+  requiresElevation?: boolean
+  command?: string
+  output?: string
 }
 
 export interface ProxyInfo {

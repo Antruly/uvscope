@@ -27,6 +27,90 @@ const sessionsLoading = ref(false)
 const audit = ref<AuditEntry[]>([])
 const auditLoading = ref(false)
 
+const accessFor = ref<User | null>(null)
+const accessPermissions = ref<Record<string, boolean>>({})
+const accessRoots = ref<string[]>([])
+const accessNewRoot = ref('')
+const accessSaving = ref(false)
+const accessError = ref('')
+
+const capabilityKeys = [
+  'desktop.use',
+  'terminal.use',
+  'files.read',
+  'files.write',
+  'files.delete',
+  'process.read',
+  'process.kill',
+  'browser.use',
+  'vscode.use',
+] as const
+
+function capabilityLabel(key: string) {
+  return t(`users.capability.${key}`)
+}
+
+function openAccess(user: User) {
+  accessFor.value = user
+  accessPermissions.value = { ...(user.permissions || {}) }
+  accessRoots.value = [...(user.fileRoots || [])]
+  accessNewRoot.value = ''
+  accessError.value = ''
+}
+
+function toggleCapability(key: string) {
+  accessPermissions.value = {
+    ...accessPermissions.value,
+    [key]: !accessPermissions.value[key],
+  }
+}
+
+function addRoot() {
+  const value = accessNewRoot.value.trim()
+  if (!value) return
+  if (!accessRoots.value.includes(value)) accessRoots.value = [...accessRoots.value, value]
+  accessNewRoot.value = ''
+}
+
+function removeRoot(index: number) {
+  accessRoots.value = accessRoots.value.filter((_, item) => item !== index)
+}
+
+function applyRoleDefaults() {
+  const role = accessFor.value?.role || 'viewer'
+  const defaults: Record<string, boolean> = {}
+  for (const key of capabilityKeys) {
+    if (role === 'admin') defaults[key] = true
+    else if (role === 'operator') {
+      defaults[key] = !(
+        key.startsWith('files.') ||
+        key === 'process.kill'
+      )
+    } else defaults[key] = false
+  }
+  accessPermissions.value = defaults
+  accessRoots.value = []
+}
+
+async function saveAccess() {
+  if (!accessFor.value || accessSaving.value) return
+  accessSaving.value = true
+  accessError.value = ''
+  try {
+    await patch(`/api/users/${accessFor.value.id}`, {
+      permissions: accessPermissions.value,
+      fileRoots: accessRoots.value,
+    })
+    accessFor.value = null
+    await load()
+    ui.notify('success', t('users.access.saved'))
+  } catch (err) {
+    accessError.value = errorMessage(err)
+  } finally {
+    accessSaving.value = false
+  }
+}
+
 async function load() {
   loading.value = true
   try {
@@ -222,6 +306,7 @@ onActivated(() => {
           </div>
           <div class="user-login">{{ user.lastLogin ? new Date(user.lastLogin).toLocaleString() : t('users.row.never') }}</div>
           <div class="user-actions">
+            <button class="icon-button icon-button--sm" :title="t('users.action.access')" @click="openAccess(user)"><Icon name="lock" :size="15" /></button>
             <button class="icon-button icon-button--sm" :title="t('users.action.resetPassword')" @click="openReset(user)"><Icon name="key" :size="15" /></button>
             <button class="icon-button icon-button--sm icon-button--danger" :title="t('users.action.deleteUser')" :disabled="user.id === auth.user?.id" @click="remove(user)"><Icon name="trash" :size="15" /></button>
           </div>
@@ -314,6 +399,187 @@ onActivated(() => {
           </form>
         </div>
       </Transition>
+      <Transition name="modal">
+        <div v-if="accessFor" class="modal-scrim" @click.self="accessFor = null">
+          <form class="modal-card modal-card--wide" @submit.prevent="saveAccess">
+            <header class="modal-head">
+              <div><span class="eyebrow">{{ t('users.access.eyebrow') }}</span><h3>{{ accessFor.username }}</h3></div>
+              <button type="button" class="icon-button" @click="accessFor = null"><Icon name="close" :size="18" /></button>
+            </header>
+            <div class="modal-body">
+              <p class="access-hint">{{ t('users.access.hint') }}</p>
+              <div class="access-grid">
+                <label v-for="key in capabilityKeys" :key="key" class="access-check">
+                  <input
+                    type="checkbox"
+                    :checked="accessPermissions[key] === true"
+                    @change="toggleCapability(key)"
+                  />
+                  <span>{{ capabilityLabel(key) }}</span>
+                </label>
+              </div>
+
+              <div class="access-section">
+                <h4>{{ t('users.files.title') }}</h4>
+                <p class="access-hint">
+                  {{ accessFor.role === 'admin' ? t('users.files.adminHint') : t('users.files.hint') }}
+                </p>
+                <div class="root-list">
+                  <div v-for="(root, index) in accessRoots" :key="root" class="root-row">
+                    <code>{{ root }}</code>
+                    <button class="icon-button icon-button--sm" type="button" :title="t('users.files.remove')" @click="removeRoot(index)">
+                      <Icon name="close" :size="14" />
+                    </button>
+                  </div>
+                  <div v-if="!accessRoots.length" class="root-empty">
+                    {{ accessFor.role === 'admin' ? t('users.files.unrestricted') : t('users.files.empty') }}
+                  </div>
+                </div>
+                <div class="root-add">
+                  <input
+                    v-model="accessNewRoot"
+                    :placeholder="t('users.files.placeholder')"
+                    @keydown.enter.prevent="addRoot"
+                  />
+                  <button class="button button--sm" type="button" @click="addRoot">
+                    <Icon name="plus" :size="14" />{{ t('users.files.add') }}
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="accessError" class="inline-alert inline-alert--danger">
+                <Icon name="alert" :size="16" />{{ accessError }}
+              </div>
+            </div>
+            <footer class="modal-foot">
+              <button type="button" class="button" @click="applyRoleDefaults">{{ t('users.capability.reset') }}</button>
+              <span class="modal-spacer" />
+              <button type="button" class="button" @click="accessFor = null">{{ t('users.access.cancel') }}</button>
+              <button type="submit" class="button button--primary" :disabled="accessSaving">
+                <span v-if="accessSaving" class="spinner" />
+                <Icon v-else name="check" :size="15" />
+                {{ t('users.access.save') }}
+              </button>
+            </footer>
+          </form>
+        </div>
+      </Transition>
     </Teleport>
   </div>
 </template>
+
+<style scoped>
+.modal-card--wide {
+  width: min(700px, calc(100vw - 32px));
+}
+
+.access-hint {
+  margin: 0 0 10px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.access-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.access-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.access-check:hover {
+  border-color: var(--border-strong);
+}
+
+.access-check input {
+  accent-color: var(--accent);
+}
+
+.access-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.access-section h4 {
+  margin: 0 0 6px;
+  color: var(--text-strong);
+  font-size: 12.5px;
+}
+
+.root-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+}
+
+.root-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+}
+
+.root-row code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.root-empty {
+  padding: 9px 10px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  color: var(--faint);
+  font-size: 11px;
+}
+
+.root-add {
+  display: flex;
+  gap: 6px;
+}
+
+.root-add input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.modal-spacer {
+  flex: 1;
+}
+
+@media (max-width: 640px) {
+  .access-grid {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

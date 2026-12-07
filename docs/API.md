@@ -95,6 +95,7 @@ Each module must be enabled in Settings and the role must have `debug`.
 | GET | `/api/tls/certificates/:id` | Metadata plus parsed certificate chain |
 | GET | `/api/tls/certificates/:id/cert` | Download the certificate PEM |
 | DELETE | `/api/tls/certificates/:id` | Delete a managed certificate (admin) |
+| GET | `/api/tls/workbench` | This workbench's own `--tls-cert` / `--tls-key` paths and public metadata |
 | POST | `/api/preview` | `{html, baseUrl, mode: safe\|scripts}` → `{id, url}` preview token (8 MiB, 120 s) |
 | DELETE | `/api/preview/:id` | Drop a preview token |
 | GET | `/preview/:id` | Token-based HTML with `CSP: sandbox allow-scripts` (no auth) |
@@ -102,6 +103,8 @@ Each module must be enabled in Settings and the role must have `debug`.
 | POST | `/api/proxies/:id/start` | Start a proxy |
 | POST | `/api/proxies/:id/stop` | Stop a proxy |
 | DELETE | `/api/proxies/:id` | Stop and delete a proxy |
+| GET | `/api/firewall` | Detected host firewall tool and persisted enabled state |
+| POST | `/api/firewall/allow` | `{port, protocol?: "tcp"}` → add a TCP allow rule (admin) |
 
 `encoding` is `text` or `hex`. Probe results always include `ok`; protocol failures are reported in
 the result rather than as an API error.
@@ -422,6 +425,25 @@ The CA key never leaves the daemon. Deleting the vault does not remove the CA; d
 
 Deleting a certificate still referenced by a proxy returns `409 certificate_in_use`.
 
+### Workbench HTTPS certificate
+
+`GET /api/tls/workbench` exposes the certificate the daemon itself was started with
+(`--tls-cert` / `--tls-key`). The reverse-proxy editor uses it for a one-click "use the same
+certificate" option:
+
+```json
+{"ok": true, "available": true, "source": "workbench", "name": "Workbench HTTPS",
+ "certPath": "/home/me/.config/uvscope/tls/server.crt",
+ "keyPath": "/home/me/.config/uvscope/tls/server.key",
+ "subject": "CN=example", "notAfter": "Nov 22 14:06:00 2041 GMT",
+ "certificate": {"…": "parsed profile"}}
+```
+
+When the daemon runs without TLS, `available` is `false` and no paths are returned. Only local
+paths and public certificate metadata are exposed; key material is never returned. Paths are
+absolute, so a supervised proxy child resolves them regardless of its working directory. The route
+requires the `proxy` module and the `debug` permission.
+
 ## Reverse proxy routing rules
 
 Upstream requests run on a per-instance worker pool (default 4 threads, 32 queued jobs). The
@@ -575,6 +597,24 @@ responding `502`/`503`/`504`, retries only for idempotent methods (`GET`, `HEAD`
 `TRACE`); other methods return the failure instead of risking a duplicate request. There is no
 active health checking: an upstream is tried again on the next request.
 
+### Host firewall helper
+
+`GET /api/firewall` detects `ufw` or `firewalld` and reports its persisted enabled state.
+`POST /api/firewall/allow` takes `{port, protocol: "tcp"}` (admin) and adds an allow rule:
+
+```json
+{"ok": true, "supported": true, "applied": false, "requiresElevation": true,
+ "tool": "ufw", "command": "sudo /usr/sbin/ufw allow 8765/tcp",
+ "output": "sudo: a password is required"}
+```
+
+The daemon runs unprivileged, so it first tries a non-interactive `sudo -n`; it never prompts and
+never uses a shell. When elevation is unavailable, `applied` is `false`, `requiresElevation` is
+`true`, and `command` is the exact command to run on the host. An unsupported platform returns
+`supported: false`. The helper only adds an allow rule; it never enables, disables or flushes the
+firewall, and it never adds a deny rule. Attempts are written to the audit log as
+`firewall.allow`.
+
 ## Virtual terminals
 
 The `terminal` module (Unix PTY or Windows ConPTY) is disabled by default; enable it in Settings. Routes require the `terminal`
@@ -631,6 +671,86 @@ The WebSocket upgrade checks the session cookie, module flag, role, terminal own
 Client messages: `{"type":"input","data":"...","encoding":"text|hex|base64"}`,
 `{"type":"resize","cols":100,"rows":30}` and `{"type":"ping"}`. The server sends SIGWINCH on
 attach so full-screen programs repaint.
+
+## Desktop files
+
+The desktop Files app uses the `files` routes. Access is gated by the `files.read`,
+`files.write` and `files.delete` capabilities (role defaults plus per-user overrides; see
+`GET /api/auth/me`) and by the user's configured roots:
+
+- an administrator with no roots is unrestricted and may browse the whole filesystem;
+- any other account with no roots has no file access;
+- otherwise every resolved path must stay inside one of the configured roots. Paths are
+  canonicalised before the check, so symlinks cannot escape a root.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/files/roots` | Allowed roots (and `unrestricted`) |
+| GET | `/api/files/list?path=` | Directory listing (5000-entry cap) |
+| GET | `/api/files/read?path=&max=` | Text/base64 preview (default 2 MiB, max 8 MiB) |
+| PUT | `/api/files/write` | `{path, content, encoding: text\|base64, expectedHash?}` |
+| POST | `/api/files/mkdir` | `{path}` |
+| POST | `/api/files/rename` | `{from, to}` |
+| POST | `/api/files/delete` | `{path, permanent?: bool, confirm?: bool}` |
+| GET | `/api/files/download?path=` | Raw file download (streamed) |
+| GET | `/api/files/trash` | Recycle bin for the current user |
+| POST | `/api/files/trash/restore` | `{id}` |
+| POST | `/api/files/trash/purge` | `{id}` |
+| POST | `/api/files/upload/init` | `{path, size}` → `{uploadId}` |
+| PUT | `/api/files/upload/:id` | Raw chunk; headers `x-upload-offset`, `x-upload-final` |
+
+Writes use a temporary file and an atomic replace. `expectedHash` (the SHA-256 returned by
+`read`) detects edits made since the file was opened and returns `409 conflict`. Deletes move
+items into `<data>/trash/<user>/<id>/` by default; `permanent: true` requires `confirm: true`
+and removes the item. Chunked uploads accept up to 16 MiB per request and are finalised with
+`x-upload-final: 1`. Writes, deletes, trash operations, uploads and downloads are written to the
+audit log.
+
+## Processes
+
+The desktop Task manager uses the `process` routes. `GET` requires `process.read`; `kill`
+requires `process.kill` (an administrator-only default that can be overridden per user).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/processes` | `{system, processes}`; CPU is sampled from the previous call |
+| POST | `/api/processes/:pid/kill` | `{force?: bool}` → SIGTERM, or SIGKILL when forced |
+
+Linux metrics come from `/proc` (`stat`, `status`, `cmdline`, `meminfo`, `loadavg`,
+`uptime`); Windows uses Toolhelp32 plus `GetProcessTimes`/`GetProcessMemoryInfo`. The first
+snapshot reports 0% CPU because usage is a delta between calls. PID 1 (and PID 4 on Windows)
+and the uvscope process itself are protected. Every kill is audited.
+
+## Browser agent
+
+The desktop Browser app renders a headless Chromium running on the host. `GET
+/api/browser/status` (requires `browser.use`) returns:
+
+```json
+{"ok": true, "url": "https://host.example:8447", "token": "…",
+ "proxyPort": 8447, "agentPort": 18790}
+```
+
+The agent is expected on `127.0.0.1:18790` and is exposed through the uvscope reverse proxy
+on `8447`. It accepts a WebSocket at `/ws?token=<token>&session=<id>`; frames are binary
+(`4-byte JSON header length`, JSON `{"type":"frame","width","height"}`, JPEG). Client messages
+are JSON: `configure`, `navigate`, `back`, `forward`, `reload`, `mouse`, `wheel`, `key`,
+`text`, `touch` and `ping`. `configure` also accepts `downloadDir`, an absolute host
+directory used for page downloads. The agent emits `{"type":"download","name","size","url"}`
+and serves the file at `GET /downloads/<session>/<name>?token=…` with an attachment
+disposition. The token lives in `<data-dir>/browser-token` (mode `0600`) and is only
+returned by the authenticated status route. See `tools/desktop-services/` for the
+user-service units and setup notes (including the optional Chrome executable used for
+H.264/AAC video).
+
+## VS Code
+
+`GET /api/vscode/status` (requires `vscode.use`) returns the code-server HTTPS URL
+(`https://<host>:8446/`), the plaintext password read from
+`~/.config/code-server/config.yaml` (or `UVSCOPE_CODE_SERVER_CONFIG`), and whether a
+password is available. The desktop VS Code app uses it to auto-submit the code-server
+login form. `hashed-password:` entries cannot be recovered and fall back to the normal
+login page.
 
 ## Service supervisor
 
