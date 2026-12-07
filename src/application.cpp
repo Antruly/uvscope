@@ -943,7 +943,7 @@ void Application::register_middleware() {
                     "media-src 'self' data: blob: http: https:; "
                     "font-src 'self' data:; connect-src 'self' ws: wss: http: https:; "
                     "frame-src 'self' blob: https:; frame-ancestors 'none'; base-uri 'self'; "
-                    "form-action 'self'");
+                    "form-action 'self' https:");
     next();
   });
 }
