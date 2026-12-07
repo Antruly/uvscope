@@ -64,6 +64,15 @@ void send_error(uvcpp::uvcpp_web_response& resp, int status, const std::string& 
   send_json(resp, status, body);
 }
 
+nlohmann::json auth_permissions(const User& user) {
+  nlohmann::json permissions = capability_effective_json(user);
+  permissions["admin.users"] = user_can(user, "admin.users");
+  permissions["admin.settings"] = user_can(user, "admin.settings");
+  permissions["admin.reset"] = user_can(user, "admin.reset");
+  permissions["debug"] = user_can(user, "debug");
+  return permissions;
+}
+
 std::optional<nlohmann::json> parse_json(const uvcpp::uvcpp_web_request& req,
                                          uvcpp::uvcpp_web_response& resp) {
   if (!req.is_json()) {
@@ -669,6 +678,29 @@ bool Application::initialize() {
     std::fprintf(stderr, "uvscope: cannot create data directory: %s\n", error.c_str());
     return false;
   }
+  {
+    const auto token_path = options_.data_dir / "browser-token";
+    std::ifstream input(token_path);
+    std::string token;
+    if (input) std::getline(input, token);
+    token.erase(std::remove_if(token.begin(), token.end(),
+                               [](unsigned char c) {
+                                 return std::isspace(c) != 0;
+                               }),
+                token.end());
+    if (token.empty()) {
+      token = random_hex(32);
+      std::ofstream output(token_path, std::ios::trunc);
+      output << token << "\n";
+      output.close();
+      std::error_code permission_error;
+      std::filesystem::permissions(
+          token_path,
+          std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+          std::filesystem::perm_options::replace, permission_error);
+    }
+    browser_token_ = token;
+  }
   if (!store_.open(options_.data_dir / "uvscope.db", &error)) {
     std::fprintf(stderr, "uvscope: cannot open database: %s\n", error.c_str());
     return false;
@@ -698,6 +730,8 @@ bool Application::initialize() {
   }
   certificates_.reset(new CertificateManager(options_.data_dir / "certs"));
   downloads_.reset(new DownloadManager(options_.data_dir));
+  files_.reset(new FilesManager(options_.data_dir));
+  process_manager_.reset(new ProcessManager());
   ws_.reset(new WsManager());
   quic_.reset(new QuicManager());
   terminal_.reset(new TerminalManager(options_.self_path));
@@ -737,6 +771,9 @@ bool Application::initialize() {
   register_debug_routes();
   register_socks5_routes();
   register_terminal_routes();
+  register_file_routes();
+  register_process_routes();
+  register_browser_routes();
   register_ws_routes();
   register_quic_routes();
   register_certificate_routes();
@@ -832,12 +869,13 @@ void Application::register_middleware() {
     resp.set_header("permissions-policy", "camera=(), microphone=(), geolocation=()");
     resp.set_header("content-security-policy",
                     // User-authored pre/post-request scripts run through new Function(), so the
-    // SPA needs 'unsafe-eval'. Everything else stays same-origin only.
-    "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+    // SPA needs 'unsafe-eval'. Everything else stays same-origin only. HTTPS frames are
+                    // allowed for the embedded code-server app.
+                    "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; "
                     "img-src 'self' data: blob: http: https:; "
                     "media-src 'self' data: blob: http: https:; "
                     "font-src 'self' data:; connect-src 'self' ws: wss: http: https:; "
-                    "frame-src 'self' blob:; frame-ancestors 'none'; base-uri 'self'; "
+                    "frame-src 'self' blob: https:; frame-ancestors 'none'; base-uri 'self'; "
                     "form-action 'self'");
     next();
   });
@@ -941,7 +979,8 @@ void Application::register_public_routes() {
     Auth::set_cookie(resp, token, 7 * 24 * 60 * 60, !options_.tls_cert.empty());
     store_.set_last_login(user->id);
     send_json(resp, 200, {{"ok", true}, {"user", user_json(*user)},
-                          {"modules", store_.module_states()}});
+                          {"modules", store_.module_states()},
+                          {"permissions", auth_permissions(*user)}});
   });
 
   app_.post("/api/auth/login", [this](uvcpp::uvcpp_web_request& req,
@@ -968,7 +1007,8 @@ void Application::register_public_routes() {
     Auth::set_cookie(resp, token, 7 * 24 * 60 * 60, !options_.tls_cert.empty());
     store_.set_last_login(user->id);
     send_json(resp, 200, {{"ok", true}, {"user", user_json(*user)},
-                          {"modules", store_.module_states()}});
+                          {"modules", store_.module_states()},
+                          {"permissions", auth_permissions(*user)}});
   });
 }
 
@@ -998,11 +1038,7 @@ void Application::register_auth_routes() {
               {{"ok", true},
                {"user", user_json(principal->user)},
                {"modules", store_.module_states()},
-               {"permissions",
-                {{"admin.users", role_can(principal->user.role, "admin.users")},
-                 {"admin.settings", role_can(principal->user.role, "admin.settings")},
-                 {"admin.reset", role_can(principal->user.role, "admin.reset")},
-                 {"debug", role_can(principal->user.role, "debug")}}}});
+               {"permissions", auth_permissions(principal->user)}});
   });
 
   app_.get("/api/auth/sessions", [this](uvcpp::uvcpp_web_request& req,
@@ -1087,7 +1123,10 @@ nlohmann::json Application::user_json(const User& user) const {
           {"roleDescription", role_permission_summary(user.role)},
           {"enabled", user.enabled},
           {"createdAt", user.created_at},
-          {"lastLogin", user.last_login}};
+          {"lastLogin", user.last_login},
+          {"permissions", capability_effective_json(user)},
+          {"permissionOverrides", user.permissions},
+          {"fileRoots", user.file_roots}};
 }
 
 // ---------------------------------------------------------------------------
@@ -2204,7 +2243,7 @@ void Application::register_terminal_routes() {
   app_.get("/api/terminal/sessions", [this](uvcpp::uvcpp_web_request& req,
                                             uvcpp::uvcpp_web_response& resp,
                                             uvcpp::uvcpp_web_next) {
-    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
     if (!principal) return;
     if (!terminal_ || !terminal_->available()) {
       send_error(resp, 503, terminal_ ? terminal_->start_error() : "terminal is unavailable",
@@ -2218,7 +2257,7 @@ void Application::register_terminal_routes() {
   app_.post("/api/terminal/sessions", [this](uvcpp::uvcpp_web_request& req,
                                              uvcpp::uvcpp_web_response& resp,
                                              uvcpp::uvcpp_web_next) {
-    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
     if (!principal) return;
     if (!terminal_ || !terminal_->available()) {
       send_error(resp, 503, terminal_ ? terminal_->start_error() : "terminal is unavailable",
@@ -2252,7 +2291,7 @@ void Application::register_terminal_routes() {
   app_.get("/api/terminal/sessions/:id", [this, can_access](uvcpp::uvcpp_web_request& req,
                                                             uvcpp::uvcpp_web_response& resp,
                                                             uvcpp::uvcpp_web_next) {
-    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
     if (!principal) return;
     const std::string* id = req.param("id");
     if (!id || !terminal_ || !can_access(*principal, *id)) {
@@ -2265,7 +2304,7 @@ void Application::register_terminal_routes() {
   app_.del("/api/terminal/sessions/:id", [this, can_access](uvcpp::uvcpp_web_request& req,
                                                             uvcpp::uvcpp_web_response& resp,
                                                             uvcpp::uvcpp_web_next) {
-    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
     if (!principal) return;
     const std::string* id = req.param("id");
     if (!id || !terminal_ || !can_access(*principal, *id)) {
@@ -2287,7 +2326,7 @@ void Application::register_terminal_routes() {
             [this, can_access](uvcpp::uvcpp_web_request& req,
                                uvcpp::uvcpp_web_response& resp,
                                uvcpp::uvcpp_web_next) {
-              const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+              const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
               if (!principal) return;
               const std::string* id = req.param("id");
               if (!id || !terminal_ || !can_access(*principal, *id)) {
@@ -2325,7 +2364,7 @@ void Application::register_terminal_routes() {
             [this, can_access](uvcpp::uvcpp_web_request& req,
                                uvcpp::uvcpp_web_response& resp,
                                uvcpp::uvcpp_web_next) {
-              const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+              const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
               if (!principal) return;
               const std::string* id = req.param("id");
               if (!id || !terminal_ || !can_access(*principal, *id)) {
@@ -2347,7 +2386,7 @@ void Application::register_terminal_routes() {
            [this, can_access](uvcpp::uvcpp_web_request& req,
                               uvcpp::uvcpp_web_response& resp,
                               uvcpp::uvcpp_web_next) {
-             const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+             const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
              if (!principal) return;
              const std::string* id = req.param("id");
              if (!id || !terminal_ || !can_access(*principal, *id)) {
@@ -2369,7 +2408,7 @@ void Application::register_terminal_routes() {
   app_.get("/api/terminal/commands", [this](uvcpp::uvcpp_web_request& req,
                                              uvcpp::uvcpp_web_response& resp,
                                              uvcpp::uvcpp_web_next) {
-    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
     if (!principal) return;
     std::string platform;
     if (const std::string* value = req.query("platform")) platform = lower(*value);
@@ -2389,7 +2428,7 @@ void Application::register_terminal_routes() {
   app_.post("/api/terminal/commands", [this](uvcpp::uvcpp_web_request& req,
                                               uvcpp::uvcpp_web_response& resp,
                                               uvcpp::uvcpp_web_next) {
-    const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+    const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
     if (!principal) return;
     const auto body = parse_json(req, resp);
     if (!body) return;
@@ -2411,7 +2450,7 @@ void Application::register_terminal_routes() {
              [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
                     uvcpp::uvcpp_web_next) {
                const auto principal =
-                   auth_.require_module(req, resp, "terminal", "terminal");
+                   auth_.require_module(req, resp, "terminal", "terminal.use");
                if (!principal) return;
                const std::string* id = req.param("id");
                if (!id) {
@@ -2440,7 +2479,7 @@ void Application::register_terminal_routes() {
   app_.del("/api/terminal/commands/:id",
            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
                   uvcpp::uvcpp_web_next) {
-             const auto principal = auth_.require_module(req, resp, "terminal", "terminal");
+             const auto principal = auth_.require_module(req, resp, "terminal", "terminal.use");
              if (!principal) return;
              const std::string* id = req.param("id");
              if (!id) {
@@ -2475,7 +2514,7 @@ void Application::register_terminal_routes() {
                    using WsConnection = std::remove_pointer_t<decltype(conn)>;
                    if (conn == nullptr) return;
                    auto principal = auth_.current(ws.request());
-                   if (!principal || !role_can(principal->user.role, "terminal") ||
+                   if (!principal || !user_can(principal->user, "terminal.use") ||
                        !store_.module_enabled("terminal") || !terminal_ ||
                        !terminal_->available()) {
                      conn->close(uvcpp::ws_close_code::POLICY_VIOLATION,
@@ -2607,6 +2646,417 @@ void Application::register_terminal_routes() {
 // ---------------------------------------------------------------------------
 // Backend WebSocket sessions
 // ---------------------------------------------------------------------------
+void Application::register_file_routes() {
+  auto error_status = [](const std::string& code) {
+    if (code == "not_found" || code == "not_a_directory" || code == "not_a_file" ||
+        code == "upload_not_found") {
+      return 404;
+    }
+    if (code == "outside_roots" || code == "no_roots" || code == "permission_denied" ||
+        code == "root_protected") {
+      return 403;
+    }
+    if (code == "exists" || code == "conflict" || code == "upload_offset") return 409;
+    if (code == "too_large") return 413;
+    if (code == "invalid_path" || code == "invalid_encoding" || code == "bad_request" ||
+        code == "parent_missing" || code == "upload_incomplete") {
+      return 400;
+    }
+    return 500;
+  };
+
+  app_.get("/api/files/roots", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.read");
+    if (!principal) return;
+    auto body = files_->roots(principal->user);
+    body["ok"] = true;
+    send_json(resp, 200, body);
+  });
+
+  app_.get("/api/files/list", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                    uvcpp::uvcpp_web_response& resp,
+                                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.read");
+    if (!principal) return;
+    const std::string* path = req.query("path");
+    if (path == nullptr || path->empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    nlohmann::json body;
+    std::string error;
+    std::string code;
+    if (!files_->list(principal->user, *path, &body, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    body["ok"] = true;
+    send_json(resp, 200, body);
+  });
+
+  app_.get("/api/files/read", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                    uvcpp::uvcpp_web_response& resp,
+                                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.read");
+    if (!principal) return;
+    const std::string* path = req.query("path");
+    if (path == nullptr || path->empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    std::size_t max_bytes = 2 * 1024 * 1024;
+    if (const std::string* max_text = req.query("max")) {
+      max_bytes = static_cast<std::size_t>(std::strtoull(max_text->c_str(), nullptr, 10));
+    }
+    max_bytes = std::min<std::size_t>(std::max<std::size_t>(max_bytes, 1024),
+                                      8 * 1024 * 1024);
+    nlohmann::json body;
+    std::string error;
+    std::string code;
+    if (!files_->read(principal->user, *path, max_bytes, &body, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    body["ok"] = true;
+    send_json(resp, 200, body);
+  });
+
+  app_.get("/api/files/download", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                        uvcpp::uvcpp_web_response& resp,
+                                                        uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.read");
+    if (!principal) return;
+    const std::string* path = req.query("path");
+    if (path == nullptr || path->empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    std::filesystem::path file;
+    std::uint64_t size = 0;
+    std::string error;
+    std::string code;
+    if (!files_->resolve_download(principal->user, *path, &file, &size, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    resp.set_header("content-type", "application/octet-stream")
+        .set_header("content-disposition",
+                    FilesManager::content_disposition(file.filename().u8string()))
+        .set_header("cache-control", "no-store");
+    audit_event(store_, req, principal->user, "files.download", *path,
+                "bytes=" + std::to_string(size));
+    resp.send_file(file.string(), static_cast<std::int64_t>(size));
+  });
+
+  app_.put("/api/files/write", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                     uvcpp::uvcpp_web_response& resp,
+                                                     uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.write");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string path = string_field(*body, "path");
+    if (path.empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    const std::string content = string_field(*body, "content");
+    const std::string encoding = lower(string_field(*body, "encoding", "text"));
+    const std::string expected_hash = string_field(*body, "expectedHash");
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->write(principal->user, path, content, encoding, expected_hash, &result,
+                       &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user, "files.write", path,
+                "encoding=" + encoding + " bytes=" +
+                    std::to_string(result.value("size", std::size_t(0))));
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/files/mkdir", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                      uvcpp::uvcpp_web_response& resp,
+                                                      uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.write");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string path = string_field(*body, "path");
+    if (path.empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->make_directory(principal->user, path, &result, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user, "files.mkdir", path, "");
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/files/rename", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                       uvcpp::uvcpp_web_response& resp,
+                                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.write");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string from = string_field(*body, "from");
+    const std::string to = string_field(*body, "to");
+    if (from.empty() || to.empty()) {
+      send_error(resp, 400, "from and to are required", "invalid_path");
+      return;
+    }
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->rename_path(principal->user, from, to, &result, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user, "files.rename", from, "to=" + to);
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/files/delete", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                       uvcpp::uvcpp_web_response& resp,
+                                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.delete");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string path = string_field(*body, "path");
+    if (path.empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    const bool permanent = bool_field(*body, "permanent", false);
+    if (permanent && !bool_field(*body, "confirm", false)) {
+      send_error(resp, 400, "permanent deletion requires confirmation", "bad_request");
+      return;
+    }
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->remove_path(principal->user, path, permanent, &result, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user,
+                permanent ? "files.delete" : "files.trash", path,
+                permanent ? "permanent" : "trashId=" + result.value("trashId", ""));
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+
+  app_.get("/api/files/trash", [this](uvcpp::uvcpp_web_request& req,
+                                       uvcpp::uvcpp_web_response& resp,
+                                       uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.delete");
+    if (!principal) return;
+    nlohmann::json body;
+    std::string error;
+    if (!files_->trash_list(principal->user, &body, &error)) {
+      send_error(resp, 500, error, "io_error");
+      return;
+    }
+    body["ok"] = true;
+    send_json(resp, 200, body);
+  });
+
+  app_.post("/api/files/trash/restore", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                              uvcpp::uvcpp_web_response& resp,
+                                                              uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.delete");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string id = string_field(*body, "id");
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->trash_restore(principal->user, id, &result, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user, "files.trash_restore", id,
+                result.value("path", ""));
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/files/trash/purge", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                           uvcpp::uvcpp_web_response& resp,
+                                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.delete");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string id = string_field(*body, "id");
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->trash_purge(principal->user, id, &result, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user, "files.trash_purge", id, "");
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+
+  app_.post("/api/files/upload/init", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                           uvcpp::uvcpp_web_response& resp,
+                                                           uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.write");
+    if (!principal) return;
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    const std::string path = string_field(*body, "path");
+    if (path.empty()) {
+      send_error(resp, 400, "path is required", "invalid_path");
+      return;
+    }
+    const std::int64_t size = body->value("size", static_cast<std::int64_t>(-1));
+    std::string id;
+    std::string error;
+    std::string code;
+    if (!files_->upload_init(principal->user, path, size, &id, &error, &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    send_json(resp, 200, {{"ok", true}, {"uploadId", id}});
+  });
+
+  app_.put("/api/files/upload/:id", [this, error_status](uvcpp::uvcpp_web_request& req,
+                                                         uvcpp::uvcpp_web_response& resp,
+                                                         uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "files.write");
+    if (!principal) return;
+    const std::string* id = req.param("id");
+    if (id == nullptr || id->empty()) {
+      send_error(resp, 400, "upload id is required", "bad_request");
+      return;
+    }
+    const std::string offset_text = req.header("x-upload-offset", "0");
+    const std::uint64_t offset =
+        static_cast<std::uint64_t>(std::strtoull(offset_text.c_str(), nullptr, 10));
+    const std::string final_text = req.header("x-upload-final", "0");
+    const bool final = final_text == "1" || final_text == "true";
+    const std::string data = req.body_str();
+    nlohmann::json result;
+    std::string error;
+    std::string code;
+    if (!files_->upload_chunk(principal->user, *id, offset, data, final, &result, &error,
+                              &code)) {
+      send_error(resp, error_status(code), error, code);
+      return;
+    }
+    if (final) {
+      audit_event(store_, req, principal->user, "files.upload",
+                  result.value("path", ""),
+                  "bytes=" + std::to_string(result.value("size", std::uint64_t(0))));
+    }
+    result["ok"] = true;
+    send_json(resp, 200, result);
+  });
+}
+
+void Application::register_process_routes() {
+  app_.get("/api/processes", [this](uvcpp::uvcpp_web_request& req,
+                                     uvcpp::uvcpp_web_response& resp,
+                                     uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "process.read");
+    if (!principal) return;
+    std::string error;
+    nlohmann::json body = process_manager_->snapshot(&error);
+    if (!error.empty()) {
+      send_error(resp, 500, error, "io_error");
+      return;
+    }
+    body["ok"] = true;
+    send_json(resp, 200, body);
+  });
+
+  app_.post("/api/processes/:pid/kill", [this](uvcpp::uvcpp_web_request& req,
+                                                uvcpp::uvcpp_web_response& resp,
+                                                uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "process.kill");
+    if (!principal) return;
+    const std::string* pid_text = req.param("pid");
+    if (pid_text == nullptr || pid_text->empty()) {
+      send_error(resp, 400, "pid is required", "bad_request");
+      return;
+    }
+    char* end = nullptr;
+    const long parsed = std::strtol(pid_text->c_str(), &end, 10);
+    if (end == pid_text->c_str() || parsed <= 0 || parsed > 2147483647L) {
+      send_error(resp, 400, "invalid pid", "bad_request");
+      return;
+    }
+    const int pid = static_cast<int>(parsed);
+    bool force = false;
+    if (!req.body_empty()) {
+      const auto body = parse_json(req, resp);
+      if (!body) return;
+      force = bool_field(*body, "force", false);
+    }
+    std::string error;
+    std::string code;
+    if (!process_manager_->kill(pid, force, &error, &code)) {
+      int status = 500;
+      if (code == "not_found") status = 404;
+      else if (code == "protected" || code == "forbidden") status = 403;
+      send_error(resp, status, error, code);
+      return;
+    }
+    audit_event(store_, req, principal->user, "process.kill", std::to_string(pid),
+                force ? "force" : "term");
+    send_json(resp, 200, {{"ok", true}, {"pid", pid}});
+  });
+}
+
+void Application::register_browser_routes() {
+  app_.get("/api/browser/status", [this](uvcpp::uvcpp_web_request& req,
+                                          uvcpp::uvcpp_web_response& resp,
+                                          uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require(req, resp, "browser.use");
+    if (!principal) return;
+    if (browser_token_.empty()) {
+      send_error(resp, 503, "browser agent token is unavailable", "unavailable");
+      return;
+    }
+    std::string host = req.header("host");
+    std::string base = host;
+    if (!base.empty() && base.front() == '[') {
+      const auto close = base.find(']');
+      if (close != std::string::npos) base = base.substr(0, close + 1);
+    } else {
+      const auto colon = base.rfind(':');
+      if (colon != std::string::npos) base = base.substr(0, colon);
+    }
+    if (base.empty()) base = "127.0.0.1";
+    const std::string url = "https://" + base + ":8447";
+    send_json(resp, 200,
+              {{"ok", true},
+               {"url", url},
+               {"token", browser_token_},
+               {"proxyPort", 8447},
+               {"agentPort", 18790}});
+  });
+}
+
 void Application::register_ws_routes() {
   auto can_access = [](const WsManager* manager, const std::string& id,
                        const Principal& principal) {
@@ -3864,8 +4314,20 @@ void Application::register_admin_routes() {
       return;
     }
     const auto created = store_.user_by_username(username);
+    if (created && (body->contains("permissions") || body->contains("fileRoots"))) {
+      std::string access_error;
+      if (!store_.set_user_access(
+              created->id,
+              body->contains("permissions") ? (*body)["permissions"] : nlohmann::json::object(),
+              body->contains("fileRoots") ? (*body)["fileRoots"] : nlohmann::json::array(),
+              &access_error)) {
+        send_error(resp, 400, access_error, "user_access_failed");
+        return;
+      }
+    }
     audit_event(store_, req, principal->user, "user.create", username, "role=" + role);
-    send_json(resp, 201, {{"ok", true}, {"user", created ? user_json(*created) : nlohmann::json()}});
+    const auto refreshed = store_.user_by_username(username);
+    send_json(resp, 201, {{"ok", true}, {"user", refreshed ? user_json(*refreshed) : nlohmann::json()}});
   });
 
   app_.patch("/api/users/:id", [this](uvcpp::uvcpp_web_request& req,
@@ -3897,9 +4359,20 @@ void Application::register_admin_routes() {
       password = (*body)["password"].get<std::string>();
     }
     std::string error;
+    const auto before = store_.user_by_id(id);
     if (!store_.update_user(id, role, enabled, password, &error)) {
       send_error(resp, 400, error, "user_update_failed");
       return;
+    }
+    if (before && (body->contains("permissions") || body->contains("fileRoots"))) {
+      if (!store_.set_user_access(
+              id,
+              body->contains("permissions") ? (*body)["permissions"] : nlohmann::json(before->permissions),
+              body->contains("fileRoots") ? (*body)["fileRoots"] : nlohmann::json(before->file_roots),
+              &error)) {
+        send_error(resp, 400, error, "user_access_failed");
+        return;
+      }
     }
     const auto updated = store_.user_by_id(id);
     audit_event(store_, req, principal->user, "user.update",

@@ -1,0 +1,16 @@
+{
+  "name": "uvscope-browser-agent",
+  "version": "1.0.0",
+  "description": "Headless Chromium screencast agent for the uvscope desktop Browser app.",
+  "private": true,
+  "type": "module",
+  "main": "index.mjs",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "playwright": "^1.65.2",
+    "ws": "^8.23.1"
+  }
+}

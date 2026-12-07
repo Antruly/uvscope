@@ -8,6 +8,28 @@ All notable changes to uvscope are documented here. The format is based on
 
 ### Added
 
+- **Web desktop shell.** A full-screen `/desktop` route with a window manager, taskbar,
+  start menu, wallpaper presets/uploads, PWA metadata and a mobile full-screen app mode.
+  Existing workbench views are registered as desktop apps; the terminal app reuses the
+  existing PTY/ConPTY sessions and WebSocket stream.
+- **Per-user desktop and file capabilities.** `desktop.use`, `terminal.use`, `files.read`,
+  `files.write`, `files.delete`, `process.read`, `process.kill`, `browser.use` and
+  `vscode.use` can override role defaults. Administrators can also assign per-user
+  filesystem roots; an administrator with no roots is unrestricted, any other account
+  with no roots has no file access.
+- **File manager API and app.** List/read/write/mkdir/rename, chunked upload, streaming
+  download, a per-user recycle bin, conflict detection with SHA-256 and audit entries for
+  destructive operations. The desktop Files app includes a text editor, image preview,
+  directory navigation and mobile layouts.
+- **Task manager.** Cross-platform process sampling (Linux `/proc`, Windows Toolhelp/PSAPI),
+  CPU/memory metrics, search/sort/auto-refresh and a permission-gated end-process action.
+  PID 1, PID 4 and the daemon itself are protected; kills are audited.
+- **Host-side browser app.** A Playwright Chromium agent streams pages over CDP screencast to
+  the desktop Browser app. The agent binds to loopback, validates a shared token and is exposed
+  through uvscope's TLS reverse proxy; mouse, keyboard, wheel and multi-touch input are forwarded.
+  Pages use the host's DNS, intranet routes and network.
+- **VS Code app.** The desktop embeds code-server (full VS Code) through an HTTPS iframe; Windows
+  hosts can run code-server in WSL2. The setup units live under `tools/desktop-services/`.
 - **Guided TLS for reverse proxies.** The proxy editor can import a certificate/key pair without
   leaving the gateway, reuse the workbench's own `--tls-cert` / `--tls-key` with one click, and
   still select any certificate from the managed vault. `GET /api/tls/workbench` exposes only the

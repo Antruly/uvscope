@@ -6,6 +6,9 @@ export interface User {
   enabled: boolean
   createdAt: string
   lastLogin: string
+  permissions?: Record<string, boolean>
+  permissionOverrides?: Record<string, boolean>
+  fileRoots?: string[]
 }
 
 export type ModuleMap = Record<'http' | 'websocket' | 'tcpudp' | 'soap' | 'tls' | 'proxy' | 'terminal', boolean>

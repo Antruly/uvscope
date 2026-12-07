@@ -17,7 +17,9 @@
 #include "auth.h"
 #include "certificate_manager.h"
 #include "download_manager.h"
+#include "files_manager.h"
 #include "preview_store.h"
+#include "process_manager.h"
 #include "proxy_manager.h"
 #include "quic_manager.h"
 #include "socks5_manager.h"
@@ -76,6 +78,9 @@ class Application {
   void register_debug_routes();
   void register_socks5_routes();
   void register_terminal_routes();
+  void register_file_routes();
+  void register_process_routes();
+  void register_browser_routes();
   void register_ws_routes();
   void register_quic_routes();
   void register_certificate_routes();
@@ -107,6 +112,8 @@ class Application {
   std::unique_ptr<TransportManager> transport_;
   std::unique_ptr<Socks5Manager> socks5_;
   std::unique_ptr<TerminalManager> terminal_;
+  std::unique_ptr<FilesManager> files_;
+  std::unique_ptr<ProcessManager> process_manager_;
   std::unique_ptr<DownloadManager> downloads_;
   std::unique_ptr<WsManager> ws_;
   std::unique_ptr<QuicManager> quic_;
@@ -118,6 +125,7 @@ class Application {
   std::chrono::steady_clock::time_point started_;
   std::string started_at_;
   std::string web_root_;
+  std::string browser_token_;
 
   mutable std::mutex update_mutex_;
   nlohmann::json update_cache_ = nlohmann::json::object();

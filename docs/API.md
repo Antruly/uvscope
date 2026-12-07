@@ -634,6 +634,73 @@ Client messages: `{"type":"input","data":"...","encoding":"text|hex|base64"}`,
 `{"type":"resize","cols":100,"rows":30}` and `{"type":"ping"}`. The server sends SIGWINCH on
 attach so full-screen programs repaint.
 
+## Desktop files
+
+The desktop Files app uses the `files` routes. Access is gated by the `files.read`,
+`files.write` and `files.delete` capabilities (role defaults plus per-user overrides; see
+`GET /api/auth/me`) and by the user's configured roots:
+
+- an administrator with no roots is unrestricted and may browse the whole filesystem;
+- any other account with no roots has no file access;
+- otherwise every resolved path must stay inside one of the configured roots. Paths are
+  canonicalised before the check, so symlinks cannot escape a root.
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/files/roots` | Allowed roots (and `unrestricted`) |
+| GET | `/api/files/list?path=` | Directory listing (5000-entry cap) |
+| GET | `/api/files/read?path=&max=` | Text/base64 preview (default 2 MiB, max 8 MiB) |
+| PUT | `/api/files/write` | `{path, content, encoding: text\|base64, expectedHash?}` |
+| POST | `/api/files/mkdir` | `{path}` |
+| POST | `/api/files/rename` | `{from, to}` |
+| POST | `/api/files/delete` | `{path, permanent?: bool, confirm?: bool}` |
+| GET | `/api/files/download?path=` | Raw file download (streamed) |
+| GET | `/api/files/trash` | Recycle bin for the current user |
+| POST | `/api/files/trash/restore` | `{id}` |
+| POST | `/api/files/trash/purge` | `{id}` |
+| POST | `/api/files/upload/init` | `{path, size}` → `{uploadId}` |
+| PUT | `/api/files/upload/:id` | Raw chunk; headers `x-upload-offset`, `x-upload-final` |
+
+Writes use a temporary file and an atomic replace. `expectedHash` (the SHA-256 returned by
+`read`) detects edits made since the file was opened and returns `409 conflict`. Deletes move
+items into `<data>/trash/<user>/<id>/` by default; `permanent: true` requires `confirm: true`
+and removes the item. Chunked uploads accept up to 16 MiB per request and are finalised with
+`x-upload-final: 1`. Writes, deletes, trash operations, uploads and downloads are written to the
+audit log.
+
+## Processes
+
+The desktop Task manager uses the `process` routes. `GET` requires `process.read`; `kill`
+requires `process.kill` (an administrator-only default that can be overridden per user).
+
+| Method | Path | Description |
+| --- | --- | --- |
+| GET | `/api/processes` | `{system, processes}`; CPU is sampled from the previous call |
+| POST | `/api/processes/:pid/kill` | `{force?: bool}` → SIGTERM, or SIGKILL when forced |
+
+Linux metrics come from `/proc` (`stat`, `status`, `cmdline`, `meminfo`, `loadavg`,
+`uptime`); Windows uses Toolhelp32 plus `GetProcessTimes`/`GetProcessMemoryInfo`. The first
+snapshot reports 0% CPU because usage is a delta between calls. PID 1 (and PID 4 on Windows)
+and the uvscope process itself are protected. Every kill is audited.
+
+## Browser agent
+
+The desktop Browser app renders a headless Chromium running on the host. `GET
+/api/browser/status` (requires `browser.use`) returns:
+
+```json
+{"ok": true, "url": "https://host.example:8447", "token": "…",
+ "proxyPort": 8447, "agentPort": 18790}
+```
+
+The agent is expected on `127.0.0.1:18790` and is exposed through the uvscope reverse proxy
+on `8447`. It accepts a WebSocket at `/ws?token=<token>&session=<id>`; frames are binary
+(`4-byte JSON header length`, JSON `{"type":"frame","width","height"}`, JPEG). Client messages
+are JSON: `configure`, `navigate`, `back`, `forward`, `reload`, `mouse`, `wheel`, `key`,
+`text`, `touch` and `ping`. The token lives in `<data-dir>/browser-token` (mode `0600`) and
+is only returned by the authenticated status route. See `tools/desktop-services/` for the
+user-service units and setup notes.
+
 ## Service supervisor
 
 `/api/supervisor` lists desired-state services of every kind (`proxy`, `listener`, `socks5`,
