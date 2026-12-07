@@ -6,6 +6,8 @@ All notable changes to uvscope are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-07
+
 ### Added
 
 - **Web desktop shell.** A full-screen `/desktop` route with a window manager, taskbar,
