@@ -19,9 +19,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <windows.h>
 #include <psapi.h>
 #include <tlhelp32.h>
-#include <windows.h>
 #else
 #include <dirent.h>
 #include <pwd.h>
