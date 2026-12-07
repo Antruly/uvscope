@@ -265,7 +265,7 @@ bool build_leaf(const NormalizedInput& input, int days, X509* issuer,
   X509_set_issuer_name(
       cert.get(),
       issuer != nullptr
-          ? const_cast<struct X509_name_st*>(X509_get0_subject_name(issuer))
+          ? const_cast<struct X509_name_st*>(X509_get_subject_name(issuer))
           : cert_name.get());
 
   X509V3_CTX ctx;
