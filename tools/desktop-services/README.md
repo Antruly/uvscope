@@ -41,6 +41,11 @@ for hosts where Playwright's Chromium runtime libraries are unpacked locally.
 Remove that line if your distribution already has the libraries, or install them
 with `sudo npx playwright install-deps chromium`.
 
+Pages with Chinese, Japanese or Korean text need fonts available to the service
+user. Install `fonts-noto-cjk` and `fonts-noto-color-emoji` through the package
+manager, or unpack those `.deb` files into `~/.local/share/fonts`, run
+`fc-cache -f`, and restart `uvscope-browser.service`.
+
 ## code-server
 
 Install the standalone [code-server](https://github.com/coder/code-server)
