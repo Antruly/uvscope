@@ -1660,7 +1660,7 @@ button.nav-item {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  z-index: 100;
+  z-index: 10000;
   max-width: min(390px, calc(100vw - 44px));
 }
 .toast {

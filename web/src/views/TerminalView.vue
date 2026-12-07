@@ -128,7 +128,7 @@ const observers = new Map<string, ResizeObserver>()
 const resizeTimers = new Map<string, number>()
 
 const isAdmin = computed(() => auth.user?.role === 'admin')
-const canOperate = computed(() => auth.user?.role === 'admin' || auth.user?.role === 'operator')
+const canOperate = computed(() => auth.canUseTerminal)
 const activeSession = computed(() => sessions.value.find((item) => item.id === activeId.value) || null)
 const visibleSessions = computed(() =>
   sessions.value.filter((item) => showAll.value || item.ownerId === auth.user?.id),

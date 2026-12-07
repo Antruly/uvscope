@@ -216,7 +216,9 @@ bool Store::migrate(std::string* error) {
            role TEXT NOT NULL DEFAULT 'viewer',
            enabled INTEGER NOT NULL DEFAULT 1,
            created_at TEXT NOT NULL,
-           last_login TEXT
+           last_login TEXT,
+           permissions TEXT NOT NULL DEFAULT '{}',
+           file_roots TEXT NOT NULL DEFAULT '[]'
          ))",
       R"(CREATE TABLE IF NOT EXISTS sessions (
            token_hash TEXT PRIMARY KEY,
@@ -299,6 +301,25 @@ bool Store::migrate(std::string* error) {
            ON terminal_commands(platform, category))"};
   for (const char* sql : statements) {
     if (!exec(sql, error)) return false;
+  }
+  // 0.4.x added per-user desktop/file capabilities to an existing users table.
+  bool has_permissions_column = false;
+  bool has_file_roots_column = false;
+  if (const auto columns = query("PRAGMA table_info(users)")) {
+    for (const auto& row : columns->rows()) {
+      if (row["name"].to_text() == "permissions") has_permissions_column = true;
+      if (row["name"].to_text() == "file_roots") has_file_roots_column = true;
+    }
+  }
+  if (!has_permissions_column) {
+    if (!exec("ALTER TABLE users ADD COLUMN permissions TEXT NOT NULL DEFAULT '{}'", error)) {
+      return false;
+    }
+  }
+  if (!has_file_roots_column) {
+    if (!exec("ALTER TABLE users ADD COLUMN file_roots TEXT NOT NULL DEFAULT '[]'", error)) {
+      return false;
+    }
   }
   // 0.3.x stores proxy routing rules in the proxy row. Older databases get the
   // column lazily; CREATE TABLE above already includes it for new files.
@@ -474,7 +495,8 @@ std::optional<User> Store::verify_login(const std::string& username,
                                         std::string* error) {
   uvcpp::uvcpp_db_table table;
   const auto st = db_.query("SELECT id, username, password_hash, role, enabled, created_at, "
-                            "COALESCE(last_login, '') AS last_login FROM users WHERE username = ?",
+                            "COALESCE(last_login, '') AS last_login, permissions, file_roots "
+                            "FROM users WHERE username = ?",
                             {username}, &table);
   if (!uvcpp::uvcpp_db_ok(st)) {
     if (error) *error = db_.last_error();
@@ -494,7 +516,8 @@ std::optional<User> Store::verify_login(const std::string& username,
 
 std::optional<User> Store::user_by_id(std::int64_t id) const {
   const auto table = query("SELECT id, username, role, enabled, created_at, "
-                           "COALESCE(last_login, '') AS last_login FROM users WHERE id = ?",
+                           "COALESCE(last_login, '') AS last_login, permissions, file_roots "
+                           "FROM users WHERE id = ?",
                            {id});
   if (!table || table->empty()) return std::nullopt;
   return row_to_user(table->rows().front());
@@ -502,7 +525,8 @@ std::optional<User> Store::user_by_id(std::int64_t id) const {
 
 std::optional<User> Store::user_by_username(const std::string& username) const {
   const auto table = query("SELECT id, username, role, enabled, created_at, "
-                           "COALESCE(last_login, '') AS last_login FROM users WHERE username = ?",
+                           "COALESCE(last_login, '') AS last_login, permissions, file_roots "
+                           "FROM users WHERE username = ?",
                            {username});
   if (!table || table->empty()) return std::nullopt;
   return row_to_user(table->rows().front());
@@ -523,7 +547,7 @@ std::optional<Session> Store::session_by_token(const std::string& token) const {
   const std::string hash = sha256_hex(token);
   const auto table = query(
       "SELECT u.id, u.username, u.role, u.enabled, u.created_at, "
-      "COALESCE(u.last_login, '') AS last_login, s.expires_at "
+      "COALESCE(u.last_login, '') AS last_login, u.permissions, u.file_roots, s.expires_at "
       "FROM sessions s JOIN users u ON u.id = s.user_id "
       "WHERE s.token_hash = ? AND s.expires_at > ?",
       {hash, now_unix()});
@@ -622,7 +646,8 @@ std::vector<AuditEntry> Store::audit_entries(std::int64_t after, int limit) cons
 std::vector<User> Store::list_users() const {
   std::vector<User> users;
   const auto table = query("SELECT id, username, role, enabled, created_at, "
-                           "COALESCE(last_login, '') AS last_login FROM users ORDER BY id ASC");
+                           "COALESCE(last_login, '') AS last_login, permissions, file_roots "
+                           "FROM users ORDER BY id ASC");
   if (!table) return users;
   for (const auto& row : table->rows()) users.push_back(row_to_user(row));
   return users;
@@ -692,6 +717,68 @@ bool Store::update_user(std::int64_t id, const std::optional<std::string>& role,
     if (!exec("UPDATE users SET password_hash = ? WHERE id = ?",
               {password_hash(*new_password), id}, error)) return false;
     exec("DELETE FROM sessions WHERE user_id = ?", {id}, nullptr);
+  }
+  return true;
+}
+
+bool Store::set_user_access(std::int64_t id, const nlohmann::json& permissions,
+                            const nlohmann::json& file_roots, std::string* error) {
+  const auto existing = user_by_id(id);
+  if (!existing) {
+    if (error) *error = "user not found";
+    return false;
+  }
+  if (!permissions.is_object()) {
+    if (error) *error = "permissions must be an object";
+    return false;
+  }
+  nlohmann::json clean_permissions = nlohmann::json::object();
+  for (auto it = permissions.begin(); it != permissions.end(); ++it) {
+    if (!capability_valid(it.key())) {
+      if (error) *error = "unknown capability: " + it.key();
+      return false;
+    }
+    if (!it.value().is_boolean()) {
+      if (error) *error = "capability values must be booleans";
+      return false;
+    }
+    clean_permissions[it.key()] = it.value().get<bool>();
+  }
+  if (!file_roots.is_array()) {
+    if (error) *error = "fileRoots must be an array";
+    return false;
+  }
+  if (file_roots.size() > 32) {
+    if (error) *error = "at most 32 file roots are allowed";
+    return false;
+  }
+  nlohmann::json clean_roots = nlohmann::json::array();
+  std::vector<std::string> seen;
+  for (const auto& item : file_roots) {
+    if (!item.is_string()) {
+      if (error) *error = "file roots must be strings";
+      return false;
+    }
+    std::string root = item.get<std::string>();
+    if (root.empty() || root.size() > 4096 || root.find('\0') != std::string::npos) {
+      if (error) *error = "invalid file root";
+      return false;
+    }
+    std::error_code ec;
+    std::filesystem::path path(root);
+    if (!path.is_absolute()) {
+      if (error) *error = "file roots must be absolute paths";
+      return false;
+    }
+    root = path.lexically_normal().string();
+    if (root.empty()) root = path.root_path().string();
+    if (std::find(seen.begin(), seen.end(), root) != seen.end()) continue;
+    seen.push_back(root);
+    clean_roots.push_back(root);
+  }
+  if (!exec("UPDATE users SET permissions = ?, file_roots = ? WHERE id = ?",
+            {clean_permissions.dump(), clean_roots.dump(), id}, error)) {
+    return false;
   }
   return true;
 }
@@ -1259,6 +1346,22 @@ User Store::row_to_user(const uvcpp::uvcpp_db_row& row) {
   user.enabled = row["enabled"].to_bool();
   user.created_at = row["created_at"].to_text();
   user.last_login = row.has("last_login") ? row["last_login"].to_text() : std::string();
+  if (row.has("permissions")) {
+    const auto parsed = nlohmann::json::parse(row["permissions"].to_text(), nullptr, false);
+    if (parsed.is_object()) {
+      for (auto it = parsed.begin(); it != parsed.end(); ++it) {
+        if (it.value().is_boolean()) user.permissions[it.key()] = it.value().get<bool>();
+      }
+    }
+  }
+  if (row.has("file_roots")) {
+    const auto parsed = nlohmann::json::parse(row["file_roots"].to_text(), nullptr, false);
+    if (parsed.is_array()) {
+      for (const auto& item : parsed) {
+        if (item.is_string()) user.file_roots.push_back(item.get<std::string>());
+      }
+    }
+  }
   return user;
 }
 
@@ -1352,6 +1455,45 @@ bool role_can(const std::string& role, const std::string& permission) {
            permission != "admin.reset";
   }
   return false;
+}
+
+std::vector<std::string> capability_keys() {
+  return {
+      "desktop.use", "terminal.use", "files.read", "files.write", "files.delete",
+      "process.read", "process.kill", "browser.use", "vscode.use",
+  };
+}
+
+bool capability_valid(const std::string& permission) {
+  const auto keys = capability_keys();
+  return std::find(keys.begin(), keys.end(), permission) != keys.end();
+}
+
+bool capability_default(const std::string& role, const std::string& permission) {
+  if (role == "admin") return true;
+  if (role == "operator") {
+    if (permission == "files.read" || permission == "files.write" ||
+        permission == "files.delete" || permission == "process.kill") {
+      return false;
+    }
+    return permission == "desktop.use" || permission == "terminal.use" ||
+           permission == "process.read" || permission == "browser.use" ||
+           permission == "vscode.use";
+  }
+  return false;
+}
+
+bool user_can(const User& user, const std::string& permission) {
+  const auto override = user.permissions.find(permission);
+  if (override != user.permissions.end()) return override->second;
+  if (capability_valid(permission)) return capability_default(user.role, permission);
+  return role_can(user.role, permission);
+}
+
+nlohmann::json capability_effective_json(const User& user) {
+  nlohmann::json out = nlohmann::json::object();
+  for (const auto& key : capability_keys()) out[key] = user_can(user, key);
+  return out;
 }
 
 }  // namespace uvscope

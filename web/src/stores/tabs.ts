@@ -33,7 +33,7 @@ export const useTabsStore = defineStore('tabs', () => {
 
   function openFromRoute(route: RouteLocationNormalizedLoaded) {
     const name = typeof route.name === 'string' ? route.name : route.path
-    if (!name || route.meta.public) return
+    if (!name || route.meta.public || route.meta.desktop) return
     const existing = tabs.value.find((tab) => tab.name === name)
     if (existing) {
       existing.path = route.fullPath

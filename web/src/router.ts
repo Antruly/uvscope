@@ -10,6 +10,18 @@ export const router = createRouter({
       meta: { title: 'Overview', titleKey: 'nav.overview', icon: 'dashboard', componentName: 'DashboardView' },
     },
     {
+      path: '/desktop',
+      name: 'desktop',
+      component: () => import('./views/DesktopView.vue'),
+      meta: {
+        title: 'Desktop',
+        titleKey: 'nav.desktop',
+        icon: 'monitor',
+        componentName: 'DesktopView',
+        desktop: true,
+      },
+    },
+    {
       path: '/http',
       name: 'http',
       component: () => import('./views/HttpView.vue'),

@@ -31,7 +31,7 @@ std::optional<Principal> Auth::require(const uvcpp::uvcpp_web_request& req,
     deny(resp, 401, "authentication required", "unauthenticated");
     return std::nullopt;
   }
-  if (!role_can(principal->user.role, permission)) {
+  if (!user_can(principal->user, permission)) {
     deny(resp, 403, "permission denied", "forbidden");
     return std::nullopt;
   }

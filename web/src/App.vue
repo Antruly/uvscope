@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { useRouter } from 'vue-router'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import AppShell from './components/AppShell.vue'
 import ToastHost from './components/ToastHost.vue'
 import LoginView from './views/LoginView.vue'
@@ -17,7 +17,9 @@ const i18n = useI18nStore()
 const t = i18n.t
 const tabs = useTabsStore()
 const router = useRouter()
+const route = useRoute()
 const loading = ref(true)
+const isDesktop = computed(() => route.meta.desktop === true)
 
 async function bootstrap() {
   loading.value = true
@@ -32,6 +34,7 @@ async function bootstrap() {
 }
 
 function authenticated() {
+  if (router.currentRoute.value.meta.desktop) return
   if (router.currentRoute.value.path === '/') {
     tabs.openFromRoute(router.currentRoute.value)
   }
@@ -65,6 +68,7 @@ onBeforeUnmount(() => window.removeEventListener('uvscope:unauthorized', unautho
 
     <SetupView v-else-if="auth.setupRequired" @authenticated="authenticated" />
     <LoginView v-else-if="!auth.isAuthenticated" @authenticated="authenticated" />
+    <RouterView v-else-if="isDesktop" />
     <AppShell v-else />
     <ToastHost />
   </div>

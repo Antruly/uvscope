@@ -33,6 +33,9 @@ const userMenuRef = ref<HTMLElement | null>(null)
 const sections = computed(() => {
   const workspace: NavItem[] = [
     { label: t('nav.overview'), icon: 'dashboard', to: '/' },
+    ...(auth.canUseDesktop
+      ? [{ label: t('nav.desktop'), icon: 'monitor', to: '/desktop' }]
+      : []),
     { label: t('nav.http'), icon: 'bolt', to: '/http', module: 'http' },
     { label: t('nav.websocket'), icon: 'pulse', to: '/websocket', module: 'websocket' },
     { label: t('nav.transport'), icon: 'layers', to: '/transport', module: 'tcpudp' },

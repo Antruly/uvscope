@@ -16,8 +16,14 @@ import help from './i18n/help'
 import listeners from './i18n/listeners'
 import socks5 from './i18n/socks5'
 import terminal from './i18n/terminal'
+import desktop from './i18n/desktop'
+import files from './i18n/files'
+import access from './i18n/access'
+import tasks from './i18n/tasks'
+import browser from './i18n/browser'
+import vscode from './i18n/vscode'
 
-const fragments = [http, ws, transport, soap, tls, proxy, users, settings, dashboard, about, help, listeners, socks5, terminal]
+const fragments = [http, ws, transport, soap, tls, proxy, users, settings, dashboard, about, help, listeners, socks5, terminal, desktop, files, access, tasks, browser, vscode]
 
 const en: Dictionary = {
   'app.warming': 'Warming up the protocol workbench',

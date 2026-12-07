@@ -28,8 +28,41 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isAuthenticated = computed(() => user.value !== null)
   const isAdmin = computed(() => user.value?.role === 'admin')
+  const isOperator = computed(
+    () => user.value?.role === 'admin' || user.value?.role === 'operator',
+  )
   const canAdminUsers = computed(() => permissions.value['admin.users'] ?? isAdmin.value)
   const canAdminSettings = computed(() => permissions.value['admin.settings'] ?? isAdmin.value)
+
+  function can(permission: string): boolean {
+    const explicit = permissions.value[permission]
+    if (explicit !== undefined) return explicit
+    // Fallbacks keep the UI usable against an older daemon that does not send
+    // the capability map yet.
+    if (
+      permission === 'desktop.use' ||
+      permission === 'terminal.use' ||
+      permission === 'process.read' ||
+      permission === 'browser.use' ||
+      permission === 'vscode.use'
+    ) {
+      return isOperator.value
+    }
+    if (permission.startsWith('files.') || permission === 'process.kill') {
+      return isAdmin.value
+    }
+    return false
+  }
+
+  const canUseDesktop = computed(() => can('desktop.use'))
+  const canUseTerminal = computed(() => can('terminal.use'))
+  const canReadFiles = computed(() => can('files.read'))
+  const canWriteFiles = computed(() => can('files.write'))
+  const canDeleteFiles = computed(() => can('files.delete'))
+  const canUseBrowser = computed(() => can('browser.use'))
+  const canUseVSCode = computed(() => can('vscode.use'))
+  const canReadProcesses = computed(() => can('process.read'))
+  const canKillProcesses = computed(() => can('process.kill'))
 
   function applyAuth(response: AuthResponse) {
     user.value = response.user
@@ -132,8 +165,19 @@ export const useAuthStore = defineStore('auth', () => {
     statusError,
     isAuthenticated,
     isAdmin,
+    isOperator,
     canAdminUsers,
     canAdminSettings,
+    can,
+    canUseDesktop,
+    canUseTerminal,
+    canReadFiles,
+    canWriteFiles,
+    canDeleteFiles,
+    canUseBrowser,
+    canUseVSCode,
+    canReadProcesses,
+    canKillProcesses,
     initialize,
     login,
     setup,
