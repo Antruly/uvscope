@@ -126,6 +126,9 @@ export const useDesktopStore = defineStore('desktop', () => {
 
   let zCounter = 10
   let windowSeq = 0
+  const layoutUser = ref<string | number>('')
+  let layoutTimer: number | undefined
+  const LAYOUT_PREFIX = 'uvscope-desktop-windows:'
 
   const activeWindow = computed(
     () => windows.value.find((item) => item.id === activeId.value) || null,
@@ -286,6 +289,94 @@ export const useDesktopStore = defineStore('desktop', () => {
     }
   }
 
+  function saveLayout() {
+    if (layoutUser.value === '') return
+    try {
+      const activeIndex = windows.value.findIndex((item) => item.id === activeId.value)
+      localStorage.setItem(
+        `${LAYOUT_PREFIX}${layoutUser.value}`,
+        JSON.stringify({
+          windows: windows.value.map((item) => ({
+            appId: item.appId,
+            titleKey: item.titleKey,
+            icon: item.icon,
+            x: item.x,
+            y: item.y,
+            w: item.w,
+            h: item.h,
+            z: item.z,
+            minimized: item.minimized,
+            maximized: item.maximized,
+          })),
+          activeIndex,
+        }),
+      )
+    } catch {
+      // Layout persistence is a convenience.
+    }
+  }
+
+  function hydrateLayout(userId: string | number, allowedAppIds: string[]) {
+    if (layoutUser.value === userId && windows.value.length > 0) return
+    if (layoutUser.value !== userId) {
+      windows.value = []
+      activeId.value = ''
+      zCounter = 10
+      windowSeq = 0
+    }
+    layoutUser.value = userId
+    try {
+      const raw = localStorage.getItem(`${LAYOUT_PREFIX}${userId}`)
+      if (!raw) return
+      const data = JSON.parse(raw) as {
+        windows?: Array<Record<string, unknown>>
+        activeIndex?: unknown
+      }
+      if (!Array.isArray(data.windows)) return
+      const restored: DesktopWindow[] = []
+      let index = 0
+      for (const item of data.windows) {
+        if (!item || typeof item.appId !== 'string' || !allowedAppIds.includes(item.appId)) continue
+        index += 1
+        const z = Number.isFinite(Number(item.z)) ? Number(item.z) : ++zCounter
+        zCounter = Math.max(zCounter, z)
+        restored.push({
+          id: `restored-${index}`,
+          appId: item.appId,
+          titleKey: typeof item.titleKey === 'string' ? item.titleKey : item.appId,
+          icon: typeof item.icon === 'string' ? item.icon : 'dot',
+          x: Number(item.x) || 0,
+          y: Number(item.y) || 0,
+          w: Number(item.w) || 720,
+          h: Number(item.h) || 480,
+          z,
+          minimized: Boolean(item.minimized),
+          maximized: Boolean(item.maximized),
+        })
+      }
+      if (!restored.length) return
+      windows.value = restored
+      windowSeq = Math.max(windowSeq, restored.length)
+      const activeIndex = Number.isInteger(data.activeIndex) ? Number(data.activeIndex) : -1
+      activeId.value =
+        restored[activeIndex]?.id ||
+        restored.find((item) => !item.minimized)?.id ||
+        ''
+    } catch {
+      // A malformed layout must not break the desktop.
+    }
+  }
+
+  watch(
+    [windows, activeId],
+    () => {
+      if (layoutUser.value === '') return
+      window.clearTimeout(layoutTimer)
+      layoutTimer = window.setTimeout(saveLayout, 300)
+    },
+    { deep: true },
+  )
+
   function goHome() {
     activeId.value = ''
     startMenuOpen.value = false
@@ -320,6 +411,7 @@ export const useDesktopStore = defineStore('desktop', () => {
     moveWindow,
     resizeWindow,
     clampAll,
+    hydrateLayout,
     goHome,
     closeAll,
   }

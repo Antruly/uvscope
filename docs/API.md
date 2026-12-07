@@ -697,9 +697,13 @@ The agent is expected on `127.0.0.1:18790` and is exposed through the uvscope re
 on `8447`. It accepts a WebSocket at `/ws?token=<token>&session=<id>`; frames are binary
 (`4-byte JSON header length`, JSON `{"type":"frame","width","height"}`, JPEG). Client messages
 are JSON: `configure`, `navigate`, `back`, `forward`, `reload`, `mouse`, `wheel`, `key`,
-`text`, `touch` and `ping`. The token lives in `<data-dir>/browser-token` (mode `0600`) and
-is only returned by the authenticated status route. See `tools/desktop-services/` for the
-user-service units and setup notes.
+`text`, `touch` and `ping`. `configure` also accepts `downloadDir`, an absolute host
+directory used for page downloads. The agent emits `{"type":"download","name","size","url"}`
+and serves the file at `GET /downloads/<session>/<name>?token=…` with an attachment
+disposition. The token lives in `<data-dir>/browser-token` (mode `0600`) and is only
+returned by the authenticated status route. See `tools/desktop-services/` for the
+user-service units and setup notes (including the optional Chrome executable used for
+H.264/AAC video).
 
 ## Service supervisor
 

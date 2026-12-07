@@ -112,6 +112,10 @@ function onResize() {
 }
 
 onMounted(() => {
+  desktop.hydrateLayout(
+    auth.user?.id ?? 'anon',
+    visibleApps.value.map((item) => item.id),
+  )
   desktop.clampAll()
   desktop.startMenuOpen = false
   desktop.wallpaperOpen = false

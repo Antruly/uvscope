@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import Icon from '../components/Icon.vue'
 import { errorMessage, get } from '../api'
 import { useAuthStore } from '../stores/auth'
@@ -17,6 +17,17 @@ interface BrowserStatus {
   agentPort: number
 }
 
+interface DownloadItem {
+  name: string
+  url: string
+  size: number
+}
+
+interface Bookmark {
+  name: string
+  url: string
+}
+
 const auth = useAuthStore()
 const i18n = useI18nStore()
 const ui = useUiStore()
@@ -26,6 +37,8 @@ const t = i18n.t
 const stage = ref<HTMLElement | null>(null)
 const canvas = ref<HTMLCanvasElement | null>(null)
 const textInput = ref<HTMLTextAreaElement | null>(null)
+const composerInput = ref<HTMLInputElement | null>(null)
+const composerText = ref('')
 const addressInput = ref<HTMLInputElement | null>(null)
 
 const status = ref<BrowserStatus | null>(null)
@@ -40,6 +53,13 @@ const canBack = ref(false)
 const canForward = ref(false)
 const pageLoading = ref(false)
 const started = ref(false)
+const downloads = ref<DownloadItem[]>([])
+const downloadsOpen = ref(false)
+const settingsOpen = ref(false)
+const bookmarks = ref<Bookmark[]>([])
+const homepage = ref('')
+const downloadDir = ref('')
+const storageKey = computed(() => `uvscope-browser-prefs:${auth.user?.id ?? 'anon'}`)
 const frameWidth = ref(1280)
 const frameHeight = ref(800)
 const editingAddress = ref(false)
@@ -47,6 +67,7 @@ const editingAddress = ref(false)
 let socket: WebSocket | null = null
 let sessionId = ''
 let lastUrl = ''
+let restoreAttempted = false
 let reconnectAttempts = 0
 let reconnectTimer: number | undefined
 let unmounted = false
@@ -57,6 +78,7 @@ let resizeTimer: number | undefined
 let configuredSize = { width: 0, height: 0 }
 let pointerPoints = new Map<number, { x: number; y: number }>()
 let mouseDown = false
+let composing = false
 
 const isMobile = computed(() => desktop.isMobile)
 const wsBase = computed(() => {
@@ -65,22 +87,17 @@ const wsBase = computed(() => {
 })
 const displayTitle = computed(() => pageTitle.value || t('browser.blank'))
 
-function makeSessionId() {
-  if (window.crypto?.randomUUID) return window.crypto.randomUUID()
-  return `s-${Date.now()}-${Math.random().toString(16).slice(2)}`
-}
-
 function send(payload: Record<string, unknown>) {
   if (socket && socket.readyState === WebSocket.OPEN) {
     socket.send(JSON.stringify(payload))
   }
 }
 
-function configure() {
+function configure(force = false) {
   if (!stage.value || !socket || socket.readyState !== WebSocket.OPEN) return
   const width = Math.max(320, Math.min(1600, Math.round(stage.value.clientWidth || 1280)))
   const height = Math.max(240, Math.min(1200, Math.round(stage.value.clientHeight || 800)))
-  if (width === configuredSize.width && height === configuredSize.height) return
+  if (!force && width === configuredSize.width && height === configuredSize.height) return
   configuredSize = { width, height }
   send({
     type: 'configure',
@@ -88,6 +105,7 @@ function configure() {
     height,
     mobile: desktop.isMobile,
     deviceScaleFactor: Math.min(window.devicePixelRatio || 1, 2),
+    downloadDir: downloadDir.value,
   })
 }
 
@@ -102,6 +120,111 @@ function normalize(input: string) {
   } catch {
     return ''
   }
+}
+
+function loadPrefs() {
+  try {
+    const raw = localStorage.getItem(storageKey.value)
+    if (!raw) return
+    const data = JSON.parse(raw) as {
+      bookmarks?: unknown
+      homepage?: unknown
+      downloadDir?: unknown
+      lastUrl?: unknown
+    }
+    if (Array.isArray(data.bookmarks)) {
+      bookmarks.value = data.bookmarks
+        .filter(
+          (item): item is Bookmark =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as Bookmark).url === 'string' &&
+            typeof (item as Bookmark).name === 'string',
+        )
+        .slice(0, 100)
+    }
+    if (typeof data.homepage === 'string') homepage.value = data.homepage
+    if (typeof data.downloadDir === 'string') downloadDir.value = data.downloadDir
+    if (typeof data.lastUrl === 'string') lastUrl = data.lastUrl
+  } catch {
+    // Preferences are a convenience.
+  }
+}
+
+function savePrefs() {
+  try {
+    localStorage.setItem(
+      storageKey.value,
+      JSON.stringify({
+        bookmarks: bookmarks.value,
+        homepage: homepage.value,
+        downloadDir: downloadDir.value,
+        lastUrl,
+      }),
+    )
+  } catch {
+    // Preferences are a convenience.
+  }
+}
+
+function saveSettings() {
+  if (homepage.value.trim()) {
+    const home = normalize(homepage.value)
+    if (!home) {
+      ui.notify('warning', t('browser.invalidUrl'))
+      return
+    }
+    homepage.value = home
+  } else {
+    homepage.value = ''
+  }
+  savePrefs()
+  settingsOpen.value = false
+  configure(true)
+  ui.notify('success', t('browser.settingsSaved'))
+}
+
+function goHome() {
+  if (!homepage.value) {
+    settingsOpen.value = true
+    return
+  }
+  go(homepage.value)
+}
+
+function addBookmark() {
+  const url = pageUrl.value || address.value
+  if (!url || url === 'about:blank') {
+    ui.notify('warning', t('browser.bookmarkInvalid'))
+    return
+  }
+  if (bookmarks.value.some((item) => item.url === url)) {
+    ui.notify('info', t('browser.bookmarkExists'))
+    return
+  }
+  bookmarks.value = [{ name: pageTitle.value || url, url }, ...bookmarks.value].slice(0, 100)
+  savePrefs()
+  ui.notify('success', t('browser.bookmarkAdded'), pageTitle.value || url)
+}
+
+function removeBookmark(url: string) {
+  bookmarks.value = bookmarks.value.filter((item) => item.url !== url)
+  savePrefs()
+}
+
+function openBookmark(item: Bookmark) {
+  settingsOpen.value = false
+  go(item.url)
+}
+
+function toggleSettings() {
+  settingsOpen.value = !settingsOpen.value
+  if (settingsOpen.value) downloadsOpen.value = false
+}
+
+function toggleDownloads() {
+  downloadsOpen.value = !downloadsOpen.value
+  if (downloadsOpen.value) settingsOpen.value = false
 }
 
 function go(target?: string) {
@@ -144,8 +267,79 @@ function openExternal() {
   if (url) window.open(url, '_blank', 'noopener,noreferrer')
 }
 
+function downloadHref(item: DownloadItem) {
+  if (!status.value) return item.url
+  return `${status.value.url}${item.url}`
+}
+
+function formatDownloadSize(size: number) {
+  if (!size) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB']
+  let value = size
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value >= 10 || unit === 0 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
+function triggerDownload(item: DownloadItem) {
+  const link = document.createElement('a')
+  link.href = downloadHref(item)
+  link.download = item.name
+  link.rel = 'noopener'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+}
+
+function onDownload(message: Record<string, unknown>) {
+  const item: DownloadItem = {
+    name: String(message.name || 'download'),
+    url: String(message.url || ''),
+    size: Number(message.size || 0),
+  }
+  if (!item.url) return
+  downloads.value = [item, ...downloads.value].slice(0, 20)
+  ui.notify('success', t('browser.download'), item.name)
+  triggerDownload(item)
+}
+
+function focusComposer() {
+  composerInput.value?.focus({ preventScroll: true })
+}
+
 function focusPage() {
-  void nextTick(() => textInput.value?.focus())
+  if (desktop.isMobile) {
+    focusComposer()
+    return
+  }
+  textInput.value?.focus({ preventScroll: true })
+}
+
+function sendComposer() {
+  const text = composerText.value
+  if (!text) return
+  send({ type: 'text', text })
+  composerText.value = ''
+  focusComposer()
+}
+
+function sendEnter() {
+  const payload = {
+    type: 'key',
+    action: 'down',
+    key: 'Enter',
+    code: 'Enter',
+    ctrl: false,
+    alt: false,
+    shift: false,
+    meta: false,
+  }
+  send(payload)
+  send({ ...payload, action: 'up' })
+  focusComposer()
 }
 
 function stagePoint(event: PointerEvent | WheelEvent | MouseEvent) {
@@ -231,9 +425,21 @@ function onContextMenu(event: MouseEvent) {
 }
 
 function onPageInput() {
+  if (composing) return
   const value = textInput.value?.value || ''
   if (!value) return
   send({ type: 'text', text: value })
+  if (textInput.value) textInput.value.value = ''
+}
+
+function onCompositionStart() {
+  composing = true
+}
+
+function onCompositionEnd(event: CompositionEvent) {
+  composing = false
+  const value = event.data || textInput.value?.value || ''
+  if (value) send({ type: 'text', text: value })
   if (textInput.value) textInput.value.value = ''
 }
 
@@ -254,7 +460,7 @@ const specialKeys = new Set([
 ])
 
 function onPageKeyDown(event: KeyboardEvent) {
-  if (!connected.value) return
+  if (!connected.value || composing) return
   const combo = event.ctrlKey || event.metaKey || event.altKey
   if (combo && (event.key === 'v' || event.key === 'V')) {
     event.preventDefault()
@@ -279,7 +485,7 @@ function onPageKeyDown(event: KeyboardEvent) {
 }
 
 function onPageKeyUp(event: KeyboardEvent) {
-  if (!connected.value) return
+  if (!connected.value || composing) return
   if (!specialKeys.has(event.key) && !(event.ctrlKey || event.metaKey || event.altKey)) return
   event.preventDefault()
 }
@@ -346,10 +552,18 @@ function handleMessage(raw: string) {
     if (!editingAddress.value && url && url !== 'about:blank') address.value = url
     if (url && url !== 'about:blank') {
       started.value = true
-      lastUrl = url
+      if (lastUrl !== url) {
+        lastUrl = url
+        savePrefs()
+      }
+    } else if (url === 'about:blank' && lastUrl && !restoreAttempted) {
+      restoreAttempted = true
+      send({ type: 'navigate', url: lastUrl })
     }
   } else if (message.type === 'error') {
     errorText.value = String(message.message || t('browser.error'))
+  } else if (message.type === 'download') {
+    onDownload(message)
   } else if (message.type === 'notice') {
     ui.notify('info', t('browser.notice'), String(message.message || ''))
   }
@@ -388,8 +602,13 @@ function connect(reconnect = false) {
     connecting.value = false
     reconnectAttempts = 0
     configuredSize = { width: 0, height: 0 }
+    restoreAttempted = false
     configure()
-    if (reconnect && lastUrl) send({ type: 'navigate', url: lastUrl })
+    if (!started.value && !lastUrl && homepage.value) {
+      window.setTimeout(() => {
+        if (!started.value) go(homepage.value)
+      }, 300)
+    }
     window.clearInterval(pongTimer)
     pongTimer = window.setInterval(() => send({ type: 'ping' }), 20000)
   }
@@ -397,12 +616,19 @@ function connect(reconnect = false) {
     if (typeof event.data === 'string') handleMessage(event.data)
     else if (event.data instanceof ArrayBuffer) handleBinary(event.data)
   }
-  current.onclose = () => {
+  current.onclose = (event) => {
     if (socket === current) socket = null
     connected.value = false
     connecting.value = false
     window.clearInterval(pongTimer)
-    if (!unmounted) scheduleReconnect()
+    if (unmounted) return
+    if (event.code === 1012) {
+      socket = null
+      errorText.value = t('browser.takenOver')
+      return
+    }
+    if (socket && socket !== current) return
+    scheduleReconnect()
   }
   current.onerror = () => {
     connecting.value = false
@@ -411,9 +637,8 @@ function connect(reconnect = false) {
 
 function reconnectNow() {
   reconnectAttempts = 0
-  sessionId = makeSessionId()
   errorText.value = ''
-  connect(Boolean(lastUrl))
+  connect()
 }
 
 function onAddressFocus() {
@@ -428,7 +653,8 @@ function onAddressBlur() {
 let observer: ResizeObserver | null = null
 
 onMounted(async () => {
-  sessionId = makeSessionId()
+  sessionId = `browser-${auth.user?.id ?? 'anon'}`
+  loadPrefs()
   try {
     await fetchStatus()
     if (!auth.canUseBrowser) {
@@ -477,6 +703,9 @@ onBeforeUnmount(() => {
       <button class="browser__icon" type="button" :title="t('browser.reload')" @click="reload">
         <Icon name="refresh" :size="15" :class="{ 'browser__spin': pageLoading }" />
       </button>
+      <button class="browser__icon" type="button" :title="t('browser.home')" @click="goHome">
+        <Icon name="home" :size="15" />
+      </button>
       <label class="browser__address">
         <Icon :name="status?.url?.startsWith('https') ? 'lock' : 'globe'" :size="13" />
         <input
@@ -495,12 +724,83 @@ onBeforeUnmount(() => {
       <button class="browser__icon browser__icon--go" type="button" :title="t('browser.go')" @click="go()">
         <Icon name="arrow-right" :size="16" />
       </button>
+      <button class="browser__icon" type="button" :title="t('browser.bookmark')" @click="addBookmark">
+        <Icon name="star" :size="15" />
+      </button>
+      <button class="browser__icon" type="button" :title="t('browser.bookmarks')" @click="toggleSettings">
+        <Icon name="bookmark" :size="15" />
+      </button>
       <button class="browser__icon" type="button" :title="t('browser.paste')" @click="pasteClipboard">
         <Icon name="copy" :size="15" />
+      </button>
+      <button class="browser__icon browser__icon--badge" type="button" :title="t('browser.downloads')" @click="toggleDownloads">
+        <Icon name="download" :size="15" />
+        <span v-if="downloads.length" class="browser__badge">{{ downloads.length }}</span>
       </button>
       <button class="browser__icon" type="button" :disabled="!pageUrl" :title="t('browser.openExternal')" @click="openExternal">
         <Icon name="external" :size="15" />
       </button>
+    </div>
+
+    <div v-if="downloadsOpen" class="browser__downloads" @pointerdown.stop>
+      <header class="browser__downloads-head">
+        <strong>{{ t('browser.downloads') }}</strong>
+        <button class="browser__icon" type="button" :title="t('browser.close')" @click="downloadsOpen = false">
+          <Icon name="close" :size="14" />
+        </button>
+      </header>
+      <a
+        v-for="item in downloads"
+        :key="item.url"
+        class="browser__download-row"
+        :href="downloadHref(item)"
+        :download="item.name"
+        :title="item.name"
+      >
+        <Icon name="download" :size="14" />
+        <span>{{ item.name }}</span>
+        <small>{{ formatDownloadSize(item.size) }}</small>
+      </a>
+      <p v-if="!downloads.length" class="browser__downloads-empty">{{ t('browser.noDownloads') }}</p>
+    </div>
+
+    <div v-if="settingsOpen" class="browser__settings" @pointerdown.stop>
+      <header class="browser__downloads-head">
+        <strong>{{ t('browser.settings') }}</strong>
+        <button class="browser__icon" type="button" :title="t('browser.close')" @click="settingsOpen = false">
+          <Icon name="close" :size="14" />
+        </button>
+      </header>
+
+      <label class="browser__setting">
+        <span>{{ t('browser.homepage') }}</span>
+        <input v-model="homepage" type="text" inputmode="url" placeholder="https://example.com" />
+      </label>
+      <label class="browser__setting">
+        <span>{{ t('browser.downloadDir') }}</span>
+        <input
+          v-model="downloadDir"
+          type="text"
+          placeholder="~/.local/share/uvscope/browser-downloads"
+        />
+        <small>{{ t('browser.downloadDirHint') }}</small>
+      </label>
+      <div class="browser__settings-actions">
+        <button class="browser__settings-save" type="button" @click="saveSettings">
+          {{ t('browser.save') }}
+        </button>
+      </div>
+
+      <h4 class="browser__settings-title">{{ t('browser.bookmarks') }}</h4>
+      <div v-for="item in bookmarks" :key="item.url" class="browser__bookmark">
+        <button class="browser__bookmark-open" type="button" :title="item.url" @click="openBookmark(item)">
+          {{ item.name }}
+        </button>
+        <button class="browser__icon" type="button" :title="t('browser.remove')" @click="removeBookmark(item.url)">
+          <Icon name="close" :size="13" />
+        </button>
+      </div>
+      <p v-if="!bookmarks.length" class="browser__downloads-empty">{{ t('browser.noBookmarks') }}</p>
     </div>
 
     <div v-if="errorText" class="browser__error">
@@ -527,6 +827,8 @@ onBeforeUnmount(() => {
         autocapitalize="off"
         spellcheck="false"
         @input="onPageInput"
+        @compositionstart="onCompositionStart"
+        @compositionend="onCompositionEnd"
         @keydown="onPageKeyDown"
         @keyup="onPageKeyUp"
       />
@@ -549,6 +851,32 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div class="browser__composer">
+      <button class="browser__composer-icon" type="button" :title="t('browser.keyboard')" @click="focusComposer">
+        <Icon name="keyboard" :size="16" />
+      </button>
+      <input
+        ref="composerInput"
+        v-model="composerText"
+        class="browser__composer-input"
+        type="text"
+        enterkeyhint="send"
+        autocomplete="off"
+        autocapitalize="off"
+        autocorrect="off"
+        spellcheck="false"
+        :placeholder="t('browser.typePlaceholder')"
+        @keydown.enter.prevent="sendComposer"
+      />
+      <button class="browser__composer-send" type="button" :disabled="!composerText" @click="sendComposer">
+        <Icon name="send" :size="14" />
+        <span>{{ t('browser.send') }}</span>
+      </button>
+      <button class="browser__composer-icon" type="button" :title="t('browser.enter')" @click="sendEnter">
+        <Icon name="arrow-right" :size="15" />
+      </button>
+    </div>
+
     <div class="browser__statusbar">
       <span class="browser__status-dot" :class="{ 'browser__status-dot--on': connected }" />
       <span class="browser__status-title">{{ displayTitle }}</span>
@@ -560,6 +888,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .browser-app {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -604,6 +933,176 @@ onBeforeUnmount(() => {
 
 .browser__icon--go {
   color: var(--accent);
+}
+
+.browser__icon--badge {
+  position: relative;
+}
+
+.browser__badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #04100d;
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 15px;
+  text-align: center;
+}
+
+.browser__downloads,
+.browser__settings {
+  position: absolute;
+  top: 46px;
+  right: 8px;
+  z-index: 20;
+  width: min(420px, calc(100vw - 16px));
+  max-height: min(360px, calc(100vh - 120px));
+  overflow: auto;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  background: rgba(12, 18, 27, 0.97);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5);
+  backdrop-filter: blur(20px);
+}
+
+.browser__downloads-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 4px 7px;
+  color: var(--text);
+  font-size: 12px;
+}
+
+.browser__downloads-head .browser__icon {
+  width: 26px;
+  height: 26px;
+}
+
+.browser__download-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: 7px;
+  color: var(--text);
+  text-decoration: none;
+  font-size: 11.5px;
+}
+
+.browser__download-row:hover {
+  background: var(--panel-hover);
+}
+
+.browser__download-row span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser__download-row small {
+  color: var(--faint);
+  font-size: 10px;
+}
+
+.browser__downloads-empty {
+  margin: 14px 4px;
+  color: var(--faint);
+  font-size: 11px;
+  text-align: center;
+}
+
+.browser__setting {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.browser__setting input {
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.browser__setting small {
+  color: var(--faint);
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+
+.browser__settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 4px 4px 8px;
+}
+
+.browser__settings-save {
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid rgba(var(--accent-rgb), 0.35);
+  border-radius: 8px;
+  background: rgba(var(--accent-rgb), 0.1);
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.browser__settings-title {
+  margin: 8px 4px 4px;
+  color: var(--faint);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.browser__bookmark {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px;
+}
+
+.browser__bookmark-open {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 7px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.browser__bookmark-open:hover {
+  background: var(--panel-hover);
+}
+
+.browser__bookmark .browser__icon {
+  width: 26px;
+  height: 26px;
 }
 
 .browser__address {
@@ -790,6 +1289,67 @@ onBeforeUnmount(() => {
   animation: browser-spin 0.8s linear infinite;
 }
 
+.browser__composer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  flex: 0 0 auto;
+}
+
+.browser__composer-icon {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.browser__composer-input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-soft);
+  color: var(--text);
+  font-size: 16px;
+}
+
+.browser__composer-input:focus {
+  outline: 2px solid rgba(var(--accent-rgb), 0.3);
+  border-color: rgba(var(--accent-rgb), 0.45);
+}
+
+.browser__composer-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 32px;
+  padding: 0 10px;
+  flex: 0 0 auto;
+  border: 1px solid rgba(var(--accent-rgb), 0.35);
+  border-radius: 8px;
+  background: rgba(var(--accent-rgb), 0.1);
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.browser__composer-send:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .browser__statusbar {
   display: flex;
   align-items: center;
@@ -857,6 +1417,15 @@ onBeforeUnmount(() => {
   .browser__statusbar {
     height: 22px;
     font-size: 9px;
+  }
+
+  .browser__composer-send {
+    width: 34px;
+    padding: 0;
+  }
+
+  .browser__composer-send span {
+    display: none;
   }
 }
 </style>

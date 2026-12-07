@@ -10,6 +10,7 @@ ExecStart=/usr/bin/node %h/work/uvscope/tools/browser-agent/index.mjs
 Environment=UVSCOPE_BROWSER_HOST=127.0.0.1
 Environment=UVSCOPE_BROWSER_PORT=18790
 Environment=UVSCOPE_BROWSER_TOKEN_FILE=%h/.local/share/uvscope/browser-token
+Environment=UVSCOPE_BROWSER_EXECUTABLE=%h/opt/google-chrome/opt/google/chrome/chrome
 Environment=LD_LIBRARY_PATH=%h/opt/chromium-deps/usr/lib/x86_64-linux-gnu
 Environment=ALSA_CONFIG_PATH=%h/opt/chromium-deps/usr/share/alsa/alsa.conf
 Restart=on-failure
