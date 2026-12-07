@@ -21,10 +21,14 @@ const TOKEN_FILE =
   process.env.UVSCOPE_BROWSER_TOKEN_FILE ||
   path.join(process.env.HOME || '', '.local/share/uvscope/browser-token')
 const MAX_SESSIONS = Number.parseInt(process.env.UVSCOPE_BROWSER_MAX_SESSIONS || '4', 10)
-const IDLE_MS = Number.parseInt(process.env.UVSCOPE_BROWSER_IDLE_MS || '120000', 10)
+const IDLE_MS = Number.parseInt(process.env.UVSCOPE_BROWSER_IDLE_MS || '604800000', 10)
 const MAX_WIDTH = 1600
 const MAX_HEIGHT = 1200
 const FRAME_QUALITY = 60
+const DOWNLOAD_DIR =
+  process.env.UVSCOPE_BROWSER_DOWNLOAD_DIR ||
+  path.join(process.env.HOME || '.', '.local/share/uvscope/browser-downloads')
+fs.mkdirSync(DOWNLOAD_DIR, { recursive: true })
 
 function readToken() {
   try {
@@ -35,7 +39,8 @@ function readToken() {
 }
 
 const TOKEN = process.env.UVSCOPE_BROWSER_TOKEN || readToken()
-const EXECUTABLE = process.env.UVSCOPE_BROWSER_EXECUTABLE || ''
+const EXECUTABLE_RAW = process.env.UVSCOPE_BROWSER_EXECUTABLE || ''
+const EXECUTABLE = EXECUTABLE_RAW && fs.existsSync(EXECUTABLE_RAW) ? EXECUTABLE_RAW : ''
 if (!TOKEN) {
   console.error(`browser token missing (${TOKEN_FILE})`)
   process.exit(1)
@@ -113,6 +118,8 @@ async function stateFor(session) {
   } catch {
     // The page can be between navigations.
   }
+  session.lastTitle = title
+  session.lastUrl = session.page.url()
   return {
     type: 'state',
     url: session.page.url(),
@@ -145,8 +152,18 @@ async function startScreencast(session) {
       maxHeight: session.height,
       everyNthFrame: 1,
     })
+    session.screencast = true
+    session.screencastRetries = 0
   } catch (error) {
     log('screencast failed', session.id, String(error))
+    // Chrome can reject Page.startScreencast before the target is attached.
+    // Retry briefly while a client is connected.
+    if (session.ws && (session.screencastRetries || 0) < 3) {
+      session.screencastRetries = (session.screencastRetries || 0) + 1
+      setTimeout(() => {
+        if (session.ws) void startScreencast(session)
+      }, 400)
+    }
   }
 }
 
@@ -174,6 +191,26 @@ async function configureSession(session, message) {
     userAgent: pageUserAgent(mobile),
     platform: mobile ? 'Android' : 'Linux',
   })
+  if (typeof message.downloadDir === 'string') {
+    const raw = message.downloadDir.trim()
+    if (raw) {
+      let directory = raw
+      if (directory === '~') directory = process.env.HOME || ''
+      else if (directory.startsWith('~/')) directory = path.join(process.env.HOME || '', directory.slice(2))
+      if (!path.isAbsolute(directory)) {
+        sendText(session, { type: 'error', message: 'Download directory must be an absolute host path.' })
+      } else {
+        try {
+          fs.mkdirSync(directory, { recursive: true })
+          session.downloadDir = directory
+        } catch (error) {
+          sendText(session, { type: 'error', message: `Cannot use download directory: ${String(error?.message || error)}` })
+        }
+      }
+    } else {
+      session.downloadDir = DOWNLOAD_DIR
+    }
+  }
   await startScreencast(session)
   await sendState(session)
 }
@@ -391,12 +428,16 @@ async function createSession(id) {
     deviceScaleFactor: 1,
     isMobile: false,
     hasTouch: true,
-    acceptDownloads: false,
+    acceptDownloads: true,
   })
   const page = await context.newPage()
   const cdp = await context.newCDPSession(page)
   await cdp.send('Page.enable')
   await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+  // Headless Chrome otherwise keeps the page unfocused, so clicking a text
+  // input does not focus it and Input.insertText has no target.
+  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {})
+  await page.bringToFront().catch(() => {})
   const session = {
     id,
     context,
@@ -410,8 +451,30 @@ async function createSession(id) {
     mouseButtons: 0,
     last: Date.now(),
     screencast: false,
+    downloadDir: DOWNLOAD_DIR,
   }
   sessions.set(id, session)
+
+  // Links with target=_blank or window.open() create a second page. The
+  // desktop Browser app is intentionally single-tab, so load that URL in the
+  // session page and close the popup.
+  context.on('page', (extra) => {
+    if (extra === page) return
+    void (async () => {
+      try {
+        await extra.waitForLoadState('domcontentloaded', { timeout: 15000 }).catch(() => {})
+        await new Promise((resolve) => setTimeout(resolve, 600))
+        const url = extra.url()
+        await extra.close().catch(() => {})
+        if (url && url !== 'about:blank') {
+          sendText(session, { type: 'notice', message: `Opening ${url}` })
+          await navigate(session, url)
+        }
+      } catch (error) {
+        log('popup handling failed', session.id, String(error))
+      }
+    })()
+  })
 
   cdp.on('Page.screencastFrame', async ({ data, metadata, sessionId }) => {
     session.screencast = true
@@ -430,6 +493,21 @@ async function createSession(id) {
     void sendState(session)
   })
   page.on('domcontentloaded', () => void sendState(session))
+  session.stateTimer = setInterval(async () => {
+    if (!session.ws || session.statePolling) return
+    session.statePolling = true
+    try {
+      const title = await session.page.title()
+      const url = session.page.url()
+      if (title !== session.lastTitle || url !== session.lastUrl) {
+        await sendState(session)
+      }
+    } catch {
+      // The page can be between navigations.
+    } finally {
+      session.statePolling = false
+    }
+  }, 800)
   page.on('crash', () => {
     sendText(session, { type: 'error', message: 'The browser page crashed.' })
     void closeSession(session)
@@ -441,12 +519,53 @@ async function createSession(id) {
     })
     await dialog.dismiss().catch(() => {})
   })
+  page.on('download', async (download) => {
+    try {
+      const suggested = download.suggestedFilename() || 'download'
+      let name = suggested
+        .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+        .replace(/^\.+/, '')
+        .slice(0, 180)
+      if (!name) name = 'download'
+      const directory = session.downloadDir || DOWNLOAD_DIR
+      fs.mkdirSync(directory, { recursive: true })
+      let file = path.join(directory, name)
+      if (fs.existsSync(file)) {
+        const dot = name.lastIndexOf('.')
+        const stem = dot > 0 ? name.slice(0, dot) : name
+        const ext = dot > 0 ? name.slice(dot) : ''
+        file = path.join(directory, `${stem}-${Date.now()}${ext}`)
+        name = path.basename(file)
+      }
+      await download.saveAs(file)
+      const stat = fs.statSync(file)
+      const url =
+        `/downloads/${encodeURIComponent(session.id)}/${encodeURIComponent(name)}` +
+        `?token=${encodeURIComponent(TOKEN)}`
+      sendText(session, {
+        type: 'download',
+        name,
+        size: stat.size,
+        path: file,
+        url,
+      })
+    } catch (error) {
+      sendText(session, {
+        type: 'error',
+        message: `download failed: ${String(error?.message || error)}`,
+      })
+    }
+  })
   log('session created', id)
   return session
 }
 
 async function closeSession(session) {
   sessions.delete(session.id)
+  if (session.stateTimer) {
+    clearInterval(session.stateTimer)
+    session.stateTimer = null
+  }
   try {
     if (session.ws) {
       session.ws.close()
@@ -551,9 +670,51 @@ async function main() {
   log('browser ready', browserVersion)
 
   const server = http.createServer((req, res) => {
-    if (req.url === '/health') {
+    let url
+    try {
+      url = new URL(req.url || '/', 'http://localhost')
+    } catch {
+      res.writeHead(400)
+      res.end()
+      return
+    }
+    if (url.pathname === '/health') {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, sessions: sessions.size, browser: browserVersion }))
+      return
+    }
+    if (url.pathname.startsWith('/downloads/')) {
+      if (url.searchParams.get('token') !== TOKEN) {
+        res.writeHead(401)
+        res.end('unauthorized')
+        return
+      }
+      const relative = decodeURIComponent(url.pathname.slice('/downloads/'.length))
+      const slash = relative.indexOf('/')
+      const sessionId = slash >= 0 ? relative.slice(0, slash) : ''
+      const name = slash >= 0 ? relative.slice(slash + 1) : ''
+      const session = sessions.get(sessionId)
+      const base = session?.downloadDir || DOWNLOAD_DIR
+      const file = path.normalize(path.join(base, name))
+      if (!name || !file.startsWith(base + path.sep)) {
+        res.writeHead(403)
+        res.end('forbidden')
+        return
+      }
+      fs.stat(file, (error, stat) => {
+        if (error || !stat.isFile()) {
+          res.writeHead(404)
+          res.end('not found')
+          return
+        }
+        res.writeHead(200, {
+          'content-type': 'application/octet-stream',
+          'content-length': stat.size,
+          'content-disposition': `attachment; filename="${path.basename(file)}"`,
+          'cache-control': 'no-store',
+        })
+        fs.createReadStream(file).pipe(res)
+      })
       return
     }
     res.writeHead(404, { 'content-type': 'text/plain' })

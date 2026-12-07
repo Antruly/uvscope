@@ -46,6 +46,12 @@ user. Install `fonts-noto-cjk` and `fonts-noto-color-emoji` through the package
 manager, or unpack those `.deb` files into `~/.local/share/fonts`, run
 `fc-cache -f`, and restart `uvscope-browser.service`.
 
+For H.264/AAC video playback, point `UVSCOPE_BROWSER_EXECUTABLE` at a Chrome
+build rather than Playwright's Chromium (the example unit uses
+`~/opt/google-chrome/opt/google/chrome/chrome`). Downloads are written to the
+directory selected in the Browser settings (default
+`~/.local/share/uvscope/browser-downloads`) and served back through the agent.
+
 ## code-server
 
 Install the standalone [code-server](https://github.com/coder/code-server)

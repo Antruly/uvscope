@@ -1003,6 +1003,10 @@ void Application::register_public_routes() {
       return;
     }
     audit_event(store_, req, *user, "auth.login", username, "");
+    // One live workbench session per account: a new sign-in invalidates the
+    // previous browser's session cookie. Desktop/browser state itself is kept
+    // by its own per-user stores and the browser agent.
+    store_.delete_sessions_for_user(user->id);
     const std::string token = store_.create_session(user->id);
     Auth::set_cookie(resp, token, 7 * 24 * 60 * 60, !options_.tls_cert.empty());
     store_.set_last_login(user->id);
