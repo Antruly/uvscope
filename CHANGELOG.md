@@ -6,6 +6,15 @@ All notable changes to uvscope are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-07
+
+### Fixed
+
+- **VS Code auto-login.** The Content-Security-Policy `form-action` directive now allows
+  the cross-origin form POST to the embedded code-server login endpoint, so opening VS
+  Code from the desktop signs in automatically instead of asking for the code-server
+  password.
+
 ## [1.1.0] - 2026-12-07
 
 ### Added
