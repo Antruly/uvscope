@@ -4,13 +4,13 @@ Two optional user services back the desktop apps:
 
 | Service | Port | Purpose |
 | --- | --- | --- |
-| `code-server.service` | `127.0.0.1:18789` | Full VS Code for the **VS Code** app |
+| `code-server.service` | `[::]:8446` (HTTPS) | Full VS Code for the **VS Code** app |
 | `uvscope-browser.service` | `127.0.0.1:18790` | Headless Chromium screencast agent for the **Browser** app |
 
-uvscope exposes them through its TLS reverse proxy:
-
-- `8446` → `http://127.0.0.1:18789` (code-server)
-- `8447` → `http://127.0.0.1:18790` (browser agent)
+The browser agent is exposed through uvscope's TLS reverse proxy on `8447`.
+code-server terminates TLS itself on `8446`; the VS Code app embeds it directly
+and auto-submits the login form with the password read through
+`GET /api/vscode/status`.
 
 The Browser app obtains the agent URL and shared token from
 `GET /api/browser/status`; the token is stored in `<data-dir>/browser-token`
@@ -59,14 +59,17 @@ release into `~/opt/code-server` and create
 `~/.config/code-server/config.yaml`:
 
 ```yaml
-bind-addr: 127.0.0.1:18789
+bind-addr: "[::]:8446"
 auth: password
 password: <a strong password>
-cert: false
+cert: /path/to/server.crt
+cert-key: /path/to/server.key
 ```
 
 Then copy `code-server.service` to `~/.config/systemd/user/`, reload systemd and
-enable it. The first login inside the desktop app uses that password.
+enable it. The desktop app reads the password from this config through the
+authenticated status route and signs in automatically; use a plaintext
+`password:` entry rather than `hashed-password:`.
 
 The example unit disables code-server's WebSocket origin check with
 `--trusted-origins "*"`, because the uvscope reverse proxy changes the Host

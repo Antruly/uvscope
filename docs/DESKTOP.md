@@ -27,12 +27,13 @@ assign filesystem roots. See **Users & Roles → lock icon**. A user with
 | Port | Service |
 | --- | --- |
 | `8788` | uvscope workbench (HTTPS) |
-| `8446` | UVSCOPE reverse proxy → code-server (`127.0.0.1:18789`) |
-| `8447` | UVSCOPE reverse proxy → browser agent (`127.0.0.1:18790`) |
+| `8446` | code-server HTTPS (direct, dual-stack) |
+| `8447` | uvscope reverse proxy → browser agent (`127.0.0.1:18790`) |
 
-The two desktop sidecars bind loopback only. Their user-service units and setup
-notes live in [`tools/desktop-services/`](../tools/desktop-services/). The
-browser agent requires Playwright's Chromium and a shared token stored at
+The browser agent binds loopback only; code-server terminates TLS itself on
+`8446`. Their user-service units and setup notes live in
+[`tools/desktop-services/`](../tools/desktop-services/). The browser agent
+requires Playwright's Chromium and a shared token stored at
 `<data-dir>/browser-token` (mode `0600`); `GET /api/browser/status` returns the
 token only to accounts with `browser.use`.
 
@@ -59,11 +60,12 @@ streamed view. DRM video and audio are not supported.
 
 ## VS Code
 
-`code-server` runs as a loopback user service and is exposed through uvscope's
-TLS reverse proxy on `8446`. The first login inside the iframe uses the password
-in `~/.config/code-server/config.yaml`. On Windows, run code-server in WSL2 and
-point the `8446` proxy at the WSL address; the browser agent itself can run
-natively on Windows.
+`code-server` terminates HTTPS directly on `[::]:8446` with the workbench
+certificate. Its password in `~/.config/code-server/config.yaml` is read by
+`GET /api/vscode/status` (requires `vscode.use`); the VS Code app auto-submits
+the login form, so users do not type it. On Windows, run code-server in WSL2 and
+publish its HTTPS port on `8446`; the browser agent itself can run natively on
+Windows.
 
 ## Notes and limitations
 

@@ -1,7 +1,7 @@
 # uvscope 开发计划
 
 > 版本：1.0.1 发布
-> 技术底座：libuvcpp 1.8.2 + Vue 3 + SQLite + libuvcpp WSDL/SOAP  
+> 技术底座：libuvcpp 1.12.1 + Vue 3 + SQLite + libuvcpp WSDL/SOAP  
 > 目标：做一款覆盖 Web 调试、协议探测与可编程反向代理的本地瑞士军刀，并保持单机、可审计、可离线部署。
 
 ---
@@ -39,8 +39,8 @@
 - 开源运营能力：关于页、GitHub 链接、star 数、版本检查、更新说明、帮助页。
 - 跨平台构建基础：CMake、MinGW-w64、CPack、GitHub Actions 工作流、Windows Inno Setup 安装脚本。
 - libuvcpp 上游修复：TLS SNI、同步 I/O 超时、install 完整性与 SOCKS5 失败阶段；这些改动
-  已在 libuvcpp v1.8.1 / v1.8.2 发布。当前只保留 `0005-ws-client-handshake-headers.patch`
-  （WebSocket 后备会话的握手 Header），其余补丁已随发布版 SDK 退役；历史复现记录见
+  已在 libuvcpp v1.8.1 / v1.8.2 发布；`0005-ws-client-handshake-headers.patch` 也已于
+  v1.12.1 上游化，`patches/upstream/` 当前不再携带补丁。历史复现记录见
   [`LIBUVCPP_UPSTREAM.zh-CN.md`](LIBUVCPP_UPSTREAM.zh-CN.md)。
 
 ### 1.2 0.1.0 明确不承诺的能力
@@ -300,6 +300,8 @@
 - 已提 PR：Antruly/libuvcpp #38 / #39 / #40 / #42；
 - 2026-10-21：libuvcpp v1.8.2 发布后切换到发布版 SDK，删除 `patches/upstream/`，
   CMake 在 SDK < 1.8.2 时直接失败；
+- 2026-11-29：升级到 libuvcpp v1.12.1，`0005` 随上游 PR #119 退役，
+  `patches/upstream/` 清空；CMake 在 SDK < 1.12.1 时直接失败；
 - 验收：`./scripts/build-libuvcpp.sh` 只克隆 `v1.8.2`，uvscope 用该 SDK 通过
   `--self-check` 与 `scripts/smoke-test.sh`。
 
@@ -895,9 +897,10 @@ bash ./scripts/smoke-test.sh ./build/uvscope 18787 18788
 
 ### 构建事实
 
-- libuvcpp 1.8.2 是发布版 SDK，uvscope 不再携带本地补丁；低于 1.8.2 的 SDK 在 configure
+- libuvcpp 1.12.1 是发布版 SDK，uvscope 不再携带本地补丁；低于 1.12.1 的 SDK 在 configure
   阶段被拒绝。1.8.2 已包含 AF_UNSPEC、TLS 证书链、SOCKS5 会话统计、总 deadline、WebSocket
-  逐帧、HTTP 流式响应与 h2/h3 事件，是 0.4 协议深度切片的上游基础。
+  逐帧、HTTP 流式响应与 h2/h3 事件；1.12.1 另含 WS 客户端握手头与 SOCKS5 服务端
+  `route_target`，是地址组/规则路由的上游基础。
 - 0.3.0 发布构建默认关闭 libuvcpp 的 QUIC、HTTP/3 选项；0.4.0 起 HTTP/2 默认启用
   （`UVCPP_ENABLE_NGHTTP2=OFF` 可构建精简版），QUIC/HTTP/3 继续关闭。
 - 本地开发可以打开这些选项构建 QUIC 版本，但默认发布资产仍关闭 QUIC。
