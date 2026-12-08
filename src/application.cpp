@@ -5249,9 +5249,13 @@ int Application::self_check() {
               decoded == "correct horse",
           "secret round-trips");
     std::string tampered = encoded;
-    if (tampered.size() > 6) {
-      char& last = tampered[tampered.size() - 2];
-      last = (last == 'A') ? 'B' : 'A';
+    // Flip a base64 character that changes the decoded bytes. The second-to-last
+    // character of the final group can carry only padding bits, which some
+    // decoders ignore, so tamper the first base64 character (part of the IV).
+    const std::size_t payload = 3;  // length of the "v1:" prefix
+    if (tampered.size() > payload) {
+      char& first = tampered[payload];
+      first = (first == 'A') ? 'B' : 'A';
     }
     check(!secrets.decrypt(tampered, &decoded, &secret_error),
           "tampered secret is rejected");
