@@ -144,6 +144,25 @@ nextSeq}`. Each event has:
   sequence (0 when the ring has never received an event or was cleared). Events with
   `seq <= after` are skipped. The ring keeps 2000 events / 4 MiB per listener.
 
+### Live traffic WebSocket
+
+`GET /api/transport/listeners/:id/traffic/ws?after=<seq>` upgrades to a WebSocket and pushes the
+same traffic event objects defined above, one event per message:
+
+- `{"type":"hello","listenerId":"<id>","firstSeq":N,"nextSeq":M}` is sent first, then one
+  `{"type":"traffic","event":{seq,at,sessionId,direction,payload}}` per retained event with
+  `seq > after` in ascending order.
+- Each new chunk is pushed immediately as one `{"type":"traffic","event":{...}}` message, including
+  for `isolated: true` listeners (relayed from the child process over IPC).
+- Clearing traffic sends `{"type":"cleared"}` and resets `seq` to 1; later events stream with the
+  new sequence. Reconnecting with an `after` cursor beyond the reset ring also yields `cleared`
+  followed by a replay from the start.
+- Deleting the listener sends `{"type":"closed","reason":"listener deleted"}` and closes the
+  socket. Stopping it leaves the socket open without events; a restarted isolated child emits
+  `cleared` because its ring starts over.
+- The endpoint requires an authenticated session with `debug` permission and the `tcpudp` module;
+  a present `Origin` must match `Host`. Rejected connections are closed with 1008.
+
 ### Capture objects
 
 `GET /api/transport/listeners/:id/captures` and `.../captures/:cid` expose protocol captures.

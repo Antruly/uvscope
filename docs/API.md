@@ -75,6 +75,7 @@ Each module must be enabled in Settings and the role must have `debug`.
 | POST | `/api/transport/listeners/:id/send` | TCP: `{sessionId, payload, encoding}`; UDP: `{peerHost, peerPort, payload, encoding}` (rejected for forwarding listeners) |
 | DELETE | `/api/transport/listeners/:id/sessions/:sid` | Close one accepted TCP session |
 | GET | `/api/transport/listeners/:id/traffic?after=&limit=` | Forwarded raw traffic events (`after` default 0, `limit` default 200, max 500) |
+| WS | `/api/transport/listeners/:id/traffic/ws?after=` | Live traffic stream (WebSocket upgrade; see below) |
 | DELETE | `/api/transport/listeners/:id/traffic` | Clear the traffic ring |
 | GET | `/api/transport/listeners/:id/captures?category=&q=&limit=&offset=` | List captures newest-first (`limit` default 100, max 500; `offset` default 0) |
 | DELETE | `/api/transport/listeners/:id/captures` | Clear the capture cache |
@@ -532,6 +533,33 @@ Traffic log (`GET .../traffic?after=&limit=`): returns `{ok, events[], firstSeq,
 event is `{seq, at, sessionId, direction, payload}` where `direction` is `c2s` or `s2c` and
 `payload` is the binary-safe payload object (up to a 16 KiB sample; `length` is the original byte
 count). The ring retains 2000 events / 4 MiB per listener. `DELETE .../traffic` returns `{ok:true}`.
+
+Live traffic stream (`GET /api/transport/listeners/:id/traffic/ws?after=<seq>`): standard
+WebSocket upgrade (registered for h1 `Upgrade` and h2/h3 extended CONNECT). It requires an
+authenticated session cookie, the `debug` permission and the `tcpudp` module; when an `Origin`
+header is present its authority must match `Host`. Missing/invalid auth, a missing module or
+listener, or a cross-origin upgrade closes the socket with policy-violation code 1008 (after the
+HTTP upgrade when the handshake itself was valid).
+
+- Immediately after connect the server sends `{"type":"hello","listenerId":"<id>","firstSeq":N,"nextSeq":M}`
+  with the current ring bounds (both 0 when empty), followed by every retained event with
+  `seq > after` in ascending order as `{"type":"traffic","event":{...}}` (`after` defaults to 0;
+  invalid values are treated as 0, and the backlog is capped at the current ring contents).
+- Every new chunk is pushed immediately as its own `{"type":"traffic","event":{...}}` message with
+  the same event object returned by the REST endpoint. This also applies when `isolated: true`: the
+  child process forwards events over IPC and the parent fans them out to WebSocket clients, so no
+  polling is needed.
+- `DELETE .../traffic` broadcasts `{"type":"cleared"}` to the listener's connections and resets
+  `seq` to 1; subsequent events continue to stream with the new sequence numbers.
+- If `after` is greater than the current newest sequence (for example the client reconnected after
+  a clear or daemon restart), the server sends `{"type":"cleared"}` after `hello` and replays the
+  ring from the beginning.
+- Deleting a listener sends `{"type":"closed","reason":"listener deleted"}` and closes the stream.
+  Stopping a listener keeps the stream connected (no events arrive while it is stopped); starting
+  a fresh isolated child emits `cleared` because its traffic ring restarts at sequence 1.
+- The stream is exempt from the HTTP idle timeout. Clients may send `{"type":"ping"}` and receive
+  `{"type":"pong"}`. The REST `GET .../traffic` endpoint remains available for exports and polling
+  clients.
 
 Capture API:
 
