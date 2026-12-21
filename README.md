@@ -56,7 +56,7 @@ Most tools stop at request/response. uvscope is built around the whole handshake
 | Backend WebSocket headers, subprotocols, frames, ping/pong, close codes | Stable |
 | One-shot TCP and UDP probes (text / hex) | Stable |
 | Persistent TCP sessions with repeated sends and event logs | Stable |
-| TCP / UDP server listeners with sessions, datagrams and replies | Stable |
+| TCP / UDP server listeners with sessions, datagrams, replies, forwarding, optional TLS/HTTP/MySQL sniffing, HTTPS and MySQL-TLS interception (custom, certified or ephemeral certificates), traffic ring and capture cache | Stable |
 | SOCKS5 client for HTTP/TCP/UDP with authentication and error classification | Stable |
 | SOCKS5 server (CONNECT / BIND / UDP ASSOCIATE) with authentication and session logs | Stable |
 | Named address groups (built-in mainland / overseas / loopback, custom CIDR sets) and first-match routing rules shared by the proxy clients | Stable |
@@ -89,12 +89,12 @@ Most tools stop at request/response. uvscope is built around the whole handshake
 
 ## Download
 
-Prebuilt **v1.1.1** assets are on the
-[Releases page](https://github.com/Antruly/uvscope/releases/tag/v1.1.1). The release ships with
+Prebuilt **v1.1.2** assets are on the
+[Releases page](https://github.com/Antruly/uvscope/releases/tag/v1.1.2). The release ships with
 `SHA256SUMS`, a Sigstore keyless signature covering the checksums and a generated SPDX SBOM.
 
 - Linux x64 / arm64: `.tar.gz`, `.deb`, `.rpm`
-- Windows x64 (MinGW): `.zip` and `uvscope-1.1.1-setup.exe`
+- Windows x64 (MinGW): `.zip` and `uvscope-1.1.2-setup.exe`
 - macOS arm64: `.tar.gz` (Homebrew `libuv` and `openssl@3` are required)
 
 Verify a download with `sha256sum -c SHA256SUMS` and

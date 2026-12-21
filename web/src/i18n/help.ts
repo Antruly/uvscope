@@ -25,7 +25,7 @@ const en: Record<string, string> = {
     'Use a daemon-side backend session to send handshake headers, subprotocols and ping/pong frames, or switch to browser-native mode when origin, mixed-content or certificate prompts are part of the test.',
   'help.modules.listeners.title': 'TCP / UDP servers',
   'help.modules.listeners.text':
-    'Bind a local TCP or UDP port, inspect accepted sessions or datagrams, and send replies from the workbench. Listener configs persist and can auto-start with the daemon.',
+    'Bind a local TCP or UDP port, inspect accepted sessions or datagrams, and send replies from the workbench. Configure port forwarding to an upstream host, protocol sniffing (HTTP/1.1, TLS ClientHello, plaintext MySQL/SQL), and HTTPS or MySQL TLS interception using a managed, custom PEM or temporary self-signed certificate. The live binary log streams forwarded payloads with an ASCII/Hex switch and clear button; capture records can be filtered by category, searched, inspected with headers/bodies or SQL details, copied as JSON and exported as JSON or text. Traffic and capture controls also work when the listener runs in a supervised child process, and the capture cache limit can be tuned per listener. Listener configs persist and can auto-start with the daemon.',
   'help.modules.terminal.title': 'Virtual terminal',
   'help.modules.terminal.text':
     'A real server-side PTY per user. Sessions keep running when you refresh or switch menus; use Ctrl+Shift+C/V for copy and paste. “Run the shell in a child process” isolates the PTY; a crashed child is restarted with a fresh shell and the output stream resets. The quick bar and command library provide searchable Linux/Windows snippets that can be pinned, edited or extended. Admins can list and close every user terminal. The module is off by default because it grants shell access.',
@@ -131,7 +131,7 @@ const zh: Record<string, string> = {
     '使用守护进程侧后端会话可自定义握手 Header、子协议并发送 ping/pong；也可切换到浏览器原生模式，用于验证 Origin、混合内容或证书提示。',
   'help.modules.listeners.title': 'TCP / UDP 服务端',
   'help.modules.listeners.text':
-    '绑定本地 TCP 或 UDP 端口，检查接入会话或数据报，并在工作台内直接回复。监听配置会持久化，并随守护进程自动启动。',
+    '绑定本地 TCP 或 UDP 端口，检查接入会话或数据报，并在工作台内直接回复。可配置到上游主机的端口转发、协议嗅探（HTTP/1.1、TLS ClientHello、MySQL 明文 / SQL），并使用托管证书、自定义 PEM 或临时自签证书进行 HTTPS / MySQL TLS 中间人拦截。实时二进制日志支持 ASCII / Hex 切换与清屏；抓包记录支持按分类筛选、搜索、查看 Header / 正文或 SQL 详情、复制为 JSON 以及导出 JSON / 文本。流量与抓包面板同样支持在受监督子进程中运行的监听，每个监听还可单独调整抓包缓存上限。监听配置会持久化，并随守护进程自动启动。',
   'help.modules.terminal.title': '虚拟终端',
   'help.modules.terminal.text':
     '每个用户一个真实的服务端 PTY。刷新或切换菜单不会终止会话；复制粘贴使用 Ctrl+Shift+C/V。勾选“在子进程中运行 Shell”可隔离 PTY；子进程崩溃后会自动拉起新的 Shell，输出流随之重置。快捷栏与命令库提供可搜索的 Linux/Windows 命令，可固定、编辑或扩展。管理员可列出并关闭所有用户的终端。该模块默认关闭，因为开启等于授予 Shell 权限。',

@@ -604,8 +604,10 @@ SOCKS5_PORT="${SOCKS5_PORT}" SOCKS5_AUTH_PORT="${SOCKS5_AUTH_PORT}" \
 SOCKS5_UDP_TARGET_PORT="${SOCKS5_UDP_TARGET_PORT}" TCP_PORT="${TCP_PORT}" python3 - <<'PY'
 import base64
 import hashlib
+import http.client
 import http.cookiejar
 import http.server
+import ssl
 import json
 import os
 import shutil
@@ -749,6 +751,23 @@ def wait_listener(listener_id, state="listening", timeout=5):
     return False
 
 
+def pick_port():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def wait_until(predicate, timeout=5.0, interval=0.05):
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
 status, created = call("POST", "/api/transport/listeners", {
     "transport": "tcp", "name": "smoke-tcp", "host": "127.0.0.1",
     "port": int(os.environ["TCP_LISTEN_PORT"]), "start": True,
@@ -820,6 +839,2118 @@ if udp_listener:
     udp.close()
     status, deleted = call("DELETE", f"/api/transport/listeners/{udp_listener}")
     check(status == 200 and deleted.get("ok") is True, f"UDP listener delete failed: {deleted}")
+
+# ---------------------------------------------------------------------------
+# Port forwarding, traffic ring, capture store and sniffing.
+# ---------------------------------------------------------------------------
+FORWARD_BIN = bytes(range(256))
+
+
+class ForwardHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body, content_type="text/plain"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/bin":
+            self._send(200, FORWARD_BIN, "application/octet-stream")
+        elif parsed.path == "/large":
+            self._send(200, b"L" * 12000)
+        else:
+            self._send(200, b"smoke-ok-body")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else b""
+        self._send(200, b"echo:" + body)
+
+
+forward_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ForwardHandler)
+forward_server.daemon_threads = True
+forward_port = forward_server.server_address[1]
+threading.Thread(target=forward_server.serve_forever, daemon=True).start()
+
+alt_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ForwardHandler)
+alt_server.daemon_threads = True
+alt_port = alt_server.server_address[1]
+threading.Thread(target=alt_server.serve_forever, daemon=True).start()
+
+# 1. TCP forward + HTTP sniff + traffic/capture/export/clear.
+fwd_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-http", "host": "127.0.0.1",
+    "port": fwd_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": True, "start": True,
+})
+fwd_listener = created.get("listener", "")
+check(status == 200 and bool(fwd_listener), f"forward listener create failed: {created}")
+if fwd_listener:
+    check(wait_listener(fwd_listener), "forward listener did not start")
+    client = http.client.HTTPConnection("127.0.0.1", fwd_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "smoke.local"})
+    response = client.getresponse()
+    ok_body = response.read()
+    check(response.status == 200 and ok_body == b"smoke-ok-body",
+          f"forwarded /ok response mismatch: {response.status} {ok_body!r}")
+    client.request("GET", "/bin", headers={"Host": "smoke.local"})
+    response = client.getresponse()
+    bin_body = response.read()
+    check(response.status == 200 and bin_body == FORWARD_BIN,
+          f"forwarded /bin response mismatch: len={len(bin_body)}")
+    client.request("POST", "/echo", body=b"post-body",
+                   headers={"Host": "smoke.local", "Content-Type": "text/plain"})
+    response = client.getresponse()
+    echo_body = response.read()
+    check(response.status == 200 and echo_body == b"echo:post-body",
+          f"forwarded /echo response mismatch: {echo_body!r}")
+    client.close()
+
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=plain-http"
+    )[1].get("total", 0) >= 3), "forward HTTP captures were not recorded")
+
+    status, sessions = call("GET", f"/api/transport/listeners/{fwd_listener}/sessions")
+    session_ids = [item.get("id") for item in sessions.get("sessions", [])]
+    check(len(session_ids) >= 1, "forward listener did not record a session")
+    if session_ids:
+        status, rejected = call("POST", f"/api/transport/listeners/{fwd_listener}/send", {
+            "sessionId": session_ids[0], "payload": "x", "encoding": "text",
+        })
+        check(status == 400 and
+              "forwarding" in str(rejected.get("error", "")),
+              f"direct send on a forwarding listener was not rejected: {status} {rejected}")
+
+    status, traffic = call("GET", f"/api/transport/listeners/{fwd_listener}/traffic?after=0")
+    events = traffic.get("events", [])
+    directions = {item.get("direction") for item in events}
+    check(status == 200 and traffic.get("ok") is True and
+          {"c2s", "s2c"}.issubset(directions),
+          f"forward traffic missing directions: {directions}")
+    check(isinstance(traffic.get("firstSeq"), int) and
+          isinstance(traffic.get("nextSeq"), int) and traffic.get("nextSeq", 0) >= len(events),
+          f"forward traffic sequence fields invalid: {traffic.get('firstSeq')} {traffic.get('nextSeq')}")
+    text_payloads = [item.get("payload", {}) for item in events
+                     if item.get("payload", {}).get("text")]
+    check(any(p.get("encoding") == "utf8" and p.get("hex") ==
+              " ".join(f"{b:02x}" for b in p.get("text", "").encode())
+              for p in text_payloads),
+          "forward traffic utf8 payload hex does not match its text")
+    binary_events = [item.get("payload", {}) for item in events
+                     if item.get("direction") == "s2c" and
+                     item.get("payload", {}).get("encoding") == "base64"]
+    check(bool(binary_events), "binary response did not produce a base64 traffic event")
+    decoded_binary = b""
+    for payload in binary_events:
+        try:
+            decoded = base64.b64decode(payload.get("base64", ""))
+        except Exception:
+            decoded = b""
+        check(payload.get("length") == len(decoded) and
+              payload.get("hex") == " ".join(f"{b:02x}" for b in decoded),
+              f"binary traffic payload metadata mismatch: "
+              f"{payload.get('length')} vs {len(decoded)}")
+        decoded_binary += decoded
+    check(FORWARD_BIN in decoded_binary,
+          f"binary traffic payload mismatch: {len(decoded_binary)} bytes")
+
+    status, captures = call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=plain-http&limit=100")
+    check(status == 200 and captures.get("ok") is True and
+          captures.get("total", 0) >= 3 and
+          captures.get("categories", {}).get("plain-http", 0) >= 3,
+          f"forward captures list invalid: {captures.get('total')} {captures.get('categories')}")
+    ids = [item.get("id") for item in captures.get("captures", [])]
+    ok_capture = next((item for item in captures.get("captures", [])
+                       if item.get("path") == "/ok"), {})
+    check(ok_capture.get("summary") == "GET http://smoke.local/ok" and
+          ok_capture.get("method") == "GET" and
+          ok_capture.get("url") == "http://smoke.local/ok" and
+          ok_capture.get("status") == 200,
+          f"plain-http capture summary fields wrong: {ok_capture}")
+    check(all(item.get("id") not in (None, "") for item in captures.get("captures", [])) and
+          len(set(ids)) == len(ids), "capture ids are missing or duplicated")
+    ok_id = ok_capture.get("id", "")
+    if ok_id:
+        status, detail_payload = call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures/{ok_id}")
+        detail = detail_payload.get("capture", {})
+        check(status == 200 and detail_payload.get("ok") is True and
+              detail.get("responseBody", {}).get("text") == "smoke-ok-body" and
+              detail.get("responseBody", {}).get("length") == len(b"smoke-ok-body") and
+              detail.get("requestBody", {}).get("length") == 0 and
+              isinstance(detail.get("requestHeaders"), list) and
+              isinstance(detail.get("responseHeaders"), list) and
+              detail.get("requestBytes", 0) > 0 and detail.get("responseBytes", 0) > 0,
+              f"capture detail mismatch: {detail_payload}")
+        echo_capture = next((item for item in call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=plain-http"
+        )[1].get("captures", []) if item.get("path") == "/echo"), {})
+        if echo_capture.get("id"):
+            status, echo_detail_payload = call(
+                "GET", f"/api/transport/listeners/{fwd_listener}/captures/{echo_capture['id']}")
+            echo_detail = echo_detail_payload.get("capture", {})
+            check(echo_detail.get("requestBody", {}).get("text") == "post-body" and
+                  echo_detail.get("responseBody", {}).get("text") == "echo:post-body",
+                  f"POST capture bodies mismatch: {echo_detail.get('requestBody')} "
+                  f"{echo_detail.get('responseBody')}")
+        export_request = urllib.request.Request(
+            base + f"/api/transport/listeners/{fwd_listener}/captures/{ok_id}/export")
+        with opener.open(export_request, timeout=5) as export_response:
+            export_headers = export_response.headers
+            export_body = export_response.read()
+            check(export_response.status == 200 and
+                  "uvscope-capture-plain-http-" in export_headers.get("Content-Disposition", "") and
+                  "application/json" in export_headers.get("Content-Type", "") and
+                  json.loads(export_body).get("id") == ok_id,
+                  f"capture JSON export mismatch: {export_headers.get('Content-Disposition')}")
+        text_request = urllib.request.Request(
+            base + f"/api/transport/listeners/{fwd_listener}/captures/{ok_id}/export?format=text")
+        with opener.open(text_request, timeout=5) as text_response:
+            text_headers = text_response.headers
+            text_body = text_response.read()
+            check(text_response.status == 200 and
+                  text_headers.get("Content-Disposition", "").endswith('.txt"') and
+                  b"GET http://smoke.local/ok" in text_body,
+                  f"capture text export mismatch: {text_headers.get('Content-Disposition')}")
+        status, missing = call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures/does-not-exist")
+        check(status == 404 and missing.get("ok") is False,
+              f"missing capture should be 404: {status} {missing}")
+        status, bad_category = call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=bogus")
+        check(status == 400, f"invalid capture category should be 400: {status} {bad_category}")
+
+    status, searched = call("GET", f"/api/transport/listeners/{fwd_listener}/captures?q=smoke")
+    check(status == 200 and searched.get("total", 0) >= 1,
+          f"capture search did not hit smoke: {searched.get('total')}")
+    status, missed = call("GET", f"/api/transport/listeners/{fwd_listener}/captures?q=no-such-xyz")
+    check(status == 200 and missed.get("total", 0) == 0,
+          f"capture search should be empty: {missed.get('total')}")
+
+    status, cleared = call("DELETE", f"/api/transport/listeners/{fwd_listener}/captures")
+    check(status == 200 and cleared.get("ok") is True, f"capture clear failed: {cleared}")
+    status, after_clear = call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/captures")
+    check(after_clear.get("total", -1) == 0, f"captures not cleared: {after_clear.get('total')}")
+    status, cleared = call("DELETE", f"/api/transport/listeners/{fwd_listener}/traffic")
+    check(status == 200 and cleared.get("ok") is True, f"traffic clear failed: {cleared}")
+    status, after_clear = call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/traffic?after=0")
+    check(after_clear.get("events") == [], f"traffic not cleared: {after_clear.get('events')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{fwd_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"forward listener delete failed: {deleted}")
+
+# 1b. TLS ClientHello sniffing and upstream connection failure handling.
+tls_sink = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tls_sink.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+tls_sink.bind(("127.0.0.1", 0))
+tls_sink.listen(8)
+tls_sink.settimeout(0.2)
+tls_sink_port = tls_sink.getsockname()[1]
+tls_sink_stop = [False]
+
+
+def tls_sink_loop():
+    while not tls_sink_stop[0]:
+        try:
+            conn, _ = tls_sink.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+
+        def handle_tls_client(client_conn):
+            try:
+                while True:
+                    chunk = client_conn.recv(4096)
+                    if not chunk:
+                        break
+                    client_conn.sendall(b"ack")
+            except OSError:
+                pass
+            finally:
+                client_conn.close()
+
+        threading.Thread(target=handle_tls_client, args=(conn,), daemon=True).start()
+
+
+threading.Thread(target=tls_sink_loop, daemon=True).start()
+tls_sniff_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-tls-sniff", "host": "127.0.0.1",
+    "port": tls_sniff_port, "forwardHost": "127.0.0.1", "forwardPort": tls_sink_port,
+    "sniff": True, "start": True,
+})
+tls_sniff_listener = created.get("listener", "")
+check(status == 200 and bool(tls_sniff_listener),
+      f"TLS sniff listener create failed: {created}")
+if tls_sniff_listener:
+    check(wait_listener(tls_sniff_listener), "TLS sniff listener did not start")
+    client_hello = bytes([
+        0x16, 0x03, 0x01, 0x00, 0x62, 0x01, 0x00, 0x00, 0x5e, 0x03, 0x03, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x06, 0x13, 0x01,
+        0x13, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10,
+        0x00, 0x0e, 0x00, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65,
+        0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, 0x68,
+        0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31, 0x00, 0x2b,
+        0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03,
+    ])
+    client = socket.create_connection(("127.0.0.1", tls_sniff_port), timeout=5)
+    client.sendall(client_hello[:12])
+    time.sleep(0.1)
+    client.sendall(client_hello[12:])
+    client.settimeout(5)
+    ack = client.recv(4096)
+    client.close()
+    check(ack == b"ack", f"TLS sniff relay mismatch: {ack!r}")
+    tls_event = {}
+    tls_deadline = time.time() + 5
+    while time.time() < tls_deadline and not tls_event:
+        _, event_payload = call(
+            "GET", f"/api/transport/listeners/{tls_sniff_listener}/events?after=0&limit=100")
+        tls_event = next((item for item in event_payload.get("events", [])
+                          if item.get("type") == "tls-hello"), {})
+        if not tls_event:
+            time.sleep(0.1)
+    check(bool(tls_event), "TLS ClientHello event was not emitted")
+    check(tls_event.get("sni") == "example.com" and
+          tls_event.get("alpn") == ["h2", "http/1.1"] and
+          tls_event.get("version") == "TLSv1.3",
+          f"TLS ClientHello event fields wrong: {tls_event}")
+    status, tls_caps = call(
+        "GET", f"/api/transport/listeners/{tls_sniff_listener}/captures")
+    check(tls_caps.get("total", 0) == 0, "TLS stream produced an HTTP capture")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{tls_sniff_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"TLS sniff listener delete failed: {deleted}")
+tls_sink_stop[0] = True
+tls_sink.close()
+
+refused_port = pick_port()
+refused_local = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-refused", "host": "127.0.0.1",
+    "port": refused_local, "forwardHost": "127.0.0.1", "forwardPort": refused_port,
+    "start": True,
+})
+refused_listener = created.get("listener", "")
+check(status == 200 and bool(refused_listener),
+      f"refused listener create failed: {created}")
+if refused_listener:
+    check(wait_listener(refused_listener), "refused listener did not start")
+    client = socket.create_connection(("127.0.0.1", refused_local), timeout=5)
+    client.settimeout(5)
+    client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+    try:
+        closed_reply = client.recv(1024)
+    except OSError:
+        closed_reply = b""
+    client.close()
+    check(closed_reply == b"", f"failed upstream connection was not closed: {closed_reply!r}")
+    check(wait_until(lambda: bool(call(
+        "GET", f"/api/transport/listeners/{refused_listener}/sessions"
+    )[1].get("sessions"))), "refused listener did not record a session")
+    status, refused_sessions = call(
+        "GET", f"/api/transport/listeners/{refused_listener}/sessions")
+    failed_session = refused_sessions.get("sessions", [{}])[0]
+    if failed_session.get("id"):
+        status, session_events = call(
+            "GET", f"/api/transport/listeners/{refused_listener}/sessions/"
+                   f"{failed_session['id']}/events?after=0")
+        errors = [item.get("error", "") for item in session_events.get("events", [])
+                  if item.get("type") == "error"]
+        check(bool(errors) and any("failed" in err or "refused" in err for err in errors),
+              f"refused upstream did not record an error event: {errors}")
+    _, refused_state = call("GET", f"/api/transport/listeners/{refused_listener}")
+    check(refused_state.get("listener", {}).get("state") == "listening",
+          f"listener left listening after upstream failure: {refused_state.get('listener')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{refused_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"refused listener delete failed: {deleted}")
+
+# 2. UDP forwarding.
+udp_upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp_upstream.bind(("127.0.0.1", 0))
+udp_upstream_port = udp_upstream.getsockname()[1]
+udp_upstream.settimeout(0.2)
+udp_stop = threading.Event()
+
+
+def udp_forward_echo():
+    while not udp_stop.is_set():
+        try:
+            data, peer = udp_upstream.recvfrom(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        udp_upstream.sendto(b"udp:" + data, peer)
+
+
+threading.Thread(target=udp_forward_echo, daemon=True).start()
+udp_fwd_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "udp", "name": "smoke-forward-udp", "host": "127.0.0.1",
+    "port": udp_fwd_port, "forwardHost": "127.0.0.1",
+    "forwardPort": udp_upstream_port, "sniff": True, "start": True,
+})
+udp_fwd_listener = created.get("listener", "")
+check(status == 200 and bool(udp_fwd_listener), f"UDP forward create failed: {created}")
+if udp_fwd_listener:
+    check(wait_listener(udp_fwd_listener), "UDP forward listener did not start")
+    udp_client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_client.bind(("127.0.0.1", 0))
+    udp_client.settimeout(5)
+    udp_client.sendto(b"udp-smoke", ("127.0.0.1", udp_fwd_port))
+    try:
+        udp_reply, _ = udp_client.recvfrom(4096)
+    except socket.timeout:
+        udp_reply = b""
+    check(udp_reply == b"udp:udp-smoke", f"UDP forward reply mismatch: {udp_reply!r}")
+    udp_client.close()
+    status, udp_traffic = call(
+        "GET", f"/api/transport/listeners/{udp_fwd_listener}/traffic?after=0")
+    udp_directions = {item.get("direction") for item in udp_traffic.get("events", [])}
+    check(status == 200 and {"c2s", "s2c"}.issubset(udp_directions),
+          f"UDP forward traffic missing directions: {udp_directions}")
+    status, udp_snapshot = call("GET", f"/api/transport/listeners/{udp_fwd_listener}")
+    udp_state = udp_snapshot.get("listener", {})
+    check(udp_state.get("datagrams", 0) >= 1 and udp_state.get("receivedBytes", 0) >= 9 and
+          udp_state.get("sentBytes", 0) >= len(b"udp:udp-smoke"),
+          f"UDP forward counters wrong: {udp_state}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{udp_fwd_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"UDP forward delete failed: {deleted}")
+udp_stop.set()
+udp_upstream.close()
+
+# 3. Capture cache eviction with a 64 KiB limit.
+cache_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-cache", "host": "127.0.0.1",
+    "port": cache_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": True, "cacheLimitBytes": 65536, "start": True,
+})
+cache_listener = created.get("listener", "")
+check(status == 200 and bool(cache_listener), f"cache listener create failed: {created}")
+if cache_listener:
+    check(wait_listener(cache_listener), "cache listener did not start")
+    client = http.client.HTTPConnection("127.0.0.1", cache_port, timeout=5)
+    client.request("GET", "/large?i=0", headers={"Host": "cache.test"})
+    response = client.getresponse()
+    response.read()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures"
+    )[1].get("total", 0) >= 1), "first cache capture was not recorded")
+    status, initial = call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures?limit=500")
+    oldest_id = initial.get("captures", [{}])[-1].get("id", "")
+    check(bool(oldest_id), "first cache capture id missing")
+    for index in range(1, 9):
+        client.request("GET", f"/large?i={index}", headers={"Host": "cache.test"})
+        response = client.getresponse()
+        response.read()
+    client.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures?limit=500"
+    )[1].get("nextSeq", 0) >= 9), "cache captures were not recorded")
+    status, cached = call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures?category=plain-http&limit=500")
+    cached_items = cached.get("captures", [])
+    cached_ids = [item.get("id") for item in cached_items]
+    sequences = [item.get("seq") for item in cached_items]
+    check(status == 200 and cached.get("limitBytes") == 65536 and
+          cached.get("totalBytes", 1 << 60) <= 65536,
+          f"capture cache byte invariant broken: {cached.get('totalBytes')} / {cached.get('limitBytes')}")
+    check(oldest_id and oldest_id not in cached_ids,
+          "oldest capture was not evicted by the cache limit")
+    check(bool(cached_items) and sequences == sorted(sequences, reverse=True),
+          f"capture list is not ordered newest-first: {sequences}")
+    check(any(item.get("url", "").endswith("?i=8") for item in cached_items),
+          "newest capture is missing after eviction")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{cache_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"cache listener delete failed: {deleted}")
+
+# 4. Isolated forwarding: captures/traffic over IPC and child reaping.
+iso_fwd_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-isolated", "host": "127.0.0.1",
+    "port": iso_fwd_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": True, "isolated": True, "start": True,
+})
+iso_fwd_listener = created.get("listener", "")
+check(status == 200 and bool(iso_fwd_listener), f"isolated forward create failed: {created}")
+if iso_fwd_listener:
+    check(wait_listener(iso_fwd_listener), "isolated forward listener did not start")
+    _, iso_snapshot_payload = call("GET", f"/api/transport/listeners/{iso_fwd_listener}")
+    iso_state = iso_snapshot_payload.get("listener", {})
+    iso_pid = iso_state.get("pid", 0)
+    check(iso_state.get("state") == "listening" and iso_pid > 0,
+          f"isolated forward snapshot invalid: {iso_state}")
+    client = http.client.HTTPConnection("127.0.0.1", iso_fwd_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "iso.local"})
+    response = client.getresponse()
+    iso_body = response.read()
+    check(response.status == 200 and iso_body == b"smoke-ok-body",
+          f"isolated forward response mismatch: {iso_body!r}")
+    client.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures?category=plain-http"
+    )[1].get("total", 0) >= 1), "isolated forward capture was not visible via IPC")
+    status, iso_traffic = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/traffic?after=0")
+    iso_directions = {item.get("direction") for item in iso_traffic.get("events", [])}
+    check(status == 200 and {"c2s", "s2c"}.issubset(iso_directions),
+          f"isolated forward traffic missing directions: {iso_directions}")
+    status, iso_caps = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures?category=plain-http")
+    check(status == 200 and iso_caps.get("total", 0) >= 1 and
+          iso_caps.get("captures", [{}])[0].get("summary") == "GET http://iso.local/ok",
+          f"isolated capture fields wrong: {iso_caps}")
+    if iso_caps.get("captures"):
+        iso_cid = iso_caps["captures"][0]["id"]
+        status, iso_detail = call(
+            "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures/{iso_cid}")
+        check(status == 200 and iso_detail.get("capture", {}).get("responseBody", {}).get("text")
+              == "smoke-ok-body", f"isolated capture detail wrong: {iso_detail}")
+        iso_export_request = urllib.request.Request(
+            base + f"/api/transport/listeners/{iso_fwd_listener}/captures/"
+                   f"{iso_cid}/export")
+        with opener.open(iso_export_request, timeout=5) as iso_export_response:
+            iso_export_headers = iso_export_response.headers
+            iso_export_body = iso_export_response.read()
+            check(iso_export_response.status == 200 and
+                  "uvscope-capture-plain-http-" in
+                  iso_export_headers.get("Content-Disposition", "") and
+                  json.loads(iso_export_body).get("id") == iso_cid,
+                  f"isolated capture export wrong: "
+                  f"{iso_export_headers.get('Content-Disposition')}")
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}"
+    )[1].get("listener", {}).get("captureCount", 0) >= 1),
+          "isolated telemetry did not report captureCount")
+    status, iso_cleared = call(
+        "DELETE", f"/api/transport/listeners/{iso_fwd_listener}/captures")
+    check(status == 200 and iso_cleared.get("ok") is True,
+          f"isolated capture clear failed: {iso_cleared}")
+    status, iso_after = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures")
+    check(iso_after.get("total", -1) == 0,
+          f"isolated captures were not cleared: {iso_after.get('total')}")
+    status, iso_cleared = call(
+        "DELETE", f"/api/transport/listeners/{iso_fwd_listener}/traffic")
+    check(status == 200 and iso_cleared.get("ok") is True,
+          f"isolated traffic clear failed: {iso_cleared}")
+    status, iso_after = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/traffic?after=0")
+    check(iso_after.get("events") == [],
+          f"isolated traffic was not cleared: {iso_after.get('events')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{iso_fwd_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"isolated forward delete failed: {deleted}")
+    if os.name == "posix" and iso_pid:
+        reaped = False
+        for _ in range(80):
+            try:
+                os.kill(iso_pid, 0)
+            except ProcessLookupError:
+                reaped = True
+                break
+            except PermissionError:
+                pass
+            time.sleep(0.1)
+        check(reaped, f"isolated forward child was not reaped: {iso_pid}")
+
+# 5. PATCH toggles sniff, cacheLimitBytes, forwardPort and isolated.
+patch_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-patch", "host": "127.0.0.1",
+    "port": patch_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": False, "start": True,
+})
+patch_listener = created.get("listener", "")
+check(status == 200 and bool(patch_listener), f"PATCH listener create failed: {created}")
+if patch_listener:
+    check(wait_listener(patch_listener), "PATCH listener did not start")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "patch.local"})
+    response = client.getresponse()
+    response.read()
+    client.close()
+    time.sleep(0.2)
+    status, before_caps = call(
+        "GET", f"/api/transport/listeners/{patch_listener}/captures")
+    check(before_caps.get("total", -1) == 0,
+          f"captures recorded with sniff disabled: {before_caps.get('total')}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}", {"sniff": True})
+    check(status == 200 and patched.get("ok") is True, f"PATCH sniff failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH sniff listener did not restart")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "patch.local"})
+    response = client.getresponse()
+    response.read()
+    client.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{patch_listener}/captures?category=plain-http"
+    )[1].get("total", 0) >= 1), "PATCH sniff=true did not record captures")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}",
+        {"cacheLimitBytes": 65536, "forwardPort": alt_port})
+    check(status == 200 and patched.get("ok") is True, f"PATCH forward settings failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH forwardPort listener did not restart")
+    _, patched_snapshot = call("GET", f"/api/transport/listeners/{patch_listener}")
+    patch_state = patched_snapshot.get("listener", {})
+    check(patch_state.get("cacheLimitBytes") == 65536 and
+          patch_state.get("forwardPort") == alt_port,
+          f"PATCH forward settings not applied: {patch_state}")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("POST", "/echo", body=b"via-alt",
+                   headers={"Host": "patch.local", "Content-Type": "text/plain"})
+    response = client.getresponse()
+    alt_body = response.read()
+    client.close()
+    check(response.status == 200 and alt_body == b"echo:via-alt",
+          f"PATCH forwardPort did not take effect: {alt_body!r}")
+    _, patched_caps = call(
+        "GET", f"/api/transport/listeners/{patch_listener}/captures?limit=500")
+    check(patched_caps.get("limitBytes") == 65536,
+          f"PATCH cacheLimitBytes not reflected: {patched_caps.get('limitBytes')}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}", {"isolated": True})
+    check(status == 200 and patched.get("ok") is True, f"PATCH isolated=true failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH isolated=true listener did not start")
+    _, iso_switch = call("GET", f"/api/transport/listeners/{patch_listener}")
+    check(iso_switch.get("listener", {}).get("isolated") is True and
+          iso_switch.get("listener", {}).get("pid", 0) > 0,
+          f"PATCH isolated=true snapshot wrong: {iso_switch.get('listener')}")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "patch.local"})
+    response = client.getresponse()
+    switch_body = response.read()
+    client.close()
+    check(response.status == 200 and switch_body == b"smoke-ok-body",
+          f"PATCH isolated=true forward failed: {switch_body!r}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}", {"isolated": False})
+    check(status == 200 and patched.get("ok") is True, f"PATCH isolated=false failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH isolated=false listener did not start")
+    _, local_switch = call("GET", f"/api/transport/listeners/{patch_listener}")
+    check(local_switch.get("listener", {}).get("isolated") is False and
+          local_switch.get("listener", {}).get("pid", 0) == 0,
+          f"PATCH isolated=false snapshot wrong: {local_switch.get('listener')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{patch_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"PATCH listener delete failed: {deleted}")
+
+# 6. Intercept validation for the implemented modes (https and mysql-tls).
+for intercept_mode in ("https", "mysql-tls"):
+    status, invalid_intercept = call("POST", "/api/transport/listeners", {
+        "transport": "tcp", "name": f"smoke-intercept-no-target-{intercept_mode}",
+        "host": "127.0.0.1", "port": pick_port(), "intercept": intercept_mode,
+        "start": False,
+    })
+    check(status == 400 and
+          "intercept requires an upstream forward target" in
+          str(invalid_intercept.get("error", "")),
+          f"intercept without upstream target should fail ({intercept_mode}): "
+          f"{status} {invalid_intercept}")
+    status, bad_udp = call("POST", "/api/transport/listeners", {
+        "transport": "udp", "name": f"smoke-intercept-udp-{intercept_mode}",
+        "host": "127.0.0.1", "port": pick_port(), "forwardHost": "127.0.0.1",
+        "forwardPort": forward_port, "intercept": intercept_mode, "start": False,
+    })
+    check(status == 400 and "tcp" in str(bad_udp.get("error", "")).lower(),
+          f"UDP interception should be rejected ({intercept_mode}): "
+          f"{status} {bad_udp}")
+
+# ---------------------------------------------------------------------------
+# 6b. HTTPS interception (intercept="https").
+# ---------------------------------------------------------------------------
+https_cert_dir = os.path.join(os.path.dirname(os.environ["COOKIE_JAR"]), "https-certs")
+os.makedirs(https_cert_dir, exist_ok=True)
+upstream_cert = os.path.join(https_cert_dir, "upstream-cert.pem")
+upstream_key = os.path.join(https_cert_dir, "upstream-key.pem")
+listener_cert = os.path.join(https_cert_dir, "listener-cert.pem")
+listener_key = os.path.join(https_cert_dir, "listener-key.pem")
+for cert_path, key_path in ((upstream_cert, upstream_key),
+                            (listener_cert, listener_key)):
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", key_path, "-out", cert_path, "-days", "2",
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    ], check=True, capture_output=True)
+https_cert_pem = open(listener_cert, "r", encoding="utf-8").read()
+https_key_pem = open(listener_key, "r", encoding="utf-8").read()
+
+https_seen = {"paths": [], "bodies": [], "hosts": []}
+
+
+class HttpsUpstreamHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body, content_type="text/plain"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        https_seen["paths"].append(self.path)
+        https_seen["hosts"].append(self.headers.get("Host", ""))
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/ok":
+            self._send(200, b"https-ok-body")
+        else:
+            self._send(404, b"https-missing")
+
+    def do_POST(self):
+        https_seen["paths"].append(self.path)
+        https_seen["hosts"].append(self.headers.get("Host", ""))
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else b""
+        https_seen["bodies"].append(body)
+        self._send(200, body)
+
+
+class QuietHttpsServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # The binary non-HTTP decrypted payload test intentionally makes the
+        # TLS-wrapped HTTP server reject a malformed request.
+        pass
+
+
+https_server = QuietHttpsServer(("127.0.0.1", 0), HttpsUpstreamHandler)
+https_server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+https_server_ctx.load_cert_chain(upstream_cert, upstream_key)
+https_server.socket = https_server_ctx.wrap_socket(https_server.socket,
+                                                   server_side=True)
+https_upstream_port = https_server.server_address[1]
+threading.Thread(target=https_server.serve_forever, daemon=True).start()
+
+
+def raw_https_request(port, request_bytes, context=None, server_hostname=None):
+    if context is None:
+        context = ssl._create_unverified_context()
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    tls = context.wrap_socket(raw, server_hostname=server_hostname)
+    tls.settimeout(5)
+    tls.sendall(request_bytes)
+    received = b""
+    while True:
+        try:
+            chunk = tls.recv(4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        received += chunk
+    tls.close()
+    return received
+
+
+# 6b-1. Empty certificate configuration -> ephemeral MITM certificate.
+https_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-ephemeral", "host": "127.0.0.1",
+    "port": https_port, "forwardHost": "127.0.0.1",
+    "forwardPort": https_upstream_port, "sniff": True,
+    "intercept": "https", "start": True,
+})
+https_listener = created.get("listener", "")
+check(status == 200 and bool(https_listener),
+      f"ephemeral HTTPS listener create failed: {created}")
+if https_listener:
+    check(wait_listener(https_listener), "ephemeral HTTPS listener did not start")
+    _, https_snapshot = call("GET", f"/api/transport/listeners/{https_listener}")
+    https_state = https_snapshot.get("listener", {})
+    snapshot_text = json.dumps(https_snapshot)
+    check(https_state.get("intercept") == "https" and
+          https_state.get("hasCertKey") is False and
+          "BEGIN CERTIFICATE" not in snapshot_text and
+          "BEGIN PRIVATE KEY" not in snapshot_text and
+          "certPem" not in snapshot_text and "keyPem" not in snapshot_text,
+          f"ephemeral HTTPS snapshot leaked or misreported cert state: {https_state}")
+    client = http.client.HTTPSConnection(
+        "127.0.0.1", https_port, context=ssl._create_unverified_context(), timeout=5)
+    expected_host = f"127.0.0.1:{https_port}"
+    try:
+        client.request("GET", "/ok", headers={"Host": expected_host})
+        response = client.getresponse()
+        ok_body = response.read()
+        check(response.status == 200 and ok_body == b"https-ok-body",
+              f"HTTPS MITM /ok mismatch: {response.status} {ok_body!r}")
+        client.request("POST", "/echo", body=b"tls-plain-body",
+                       headers={"Host": expected_host,
+                                "Content-Type": "text/plain"})
+        response = client.getresponse()
+        echo_body = response.read()
+        check(response.status == 200 and echo_body == b"tls-plain-body",
+              f"HTTPS MITM /echo mismatch: {response.status} {echo_body!r}")
+    finally:
+        client.close()
+    check(https_seen["bodies"] and https_seen["bodies"][-1] == b"tls-plain-body",
+          f"upstream did not see the decrypted POST body: {https_seen['bodies']}")
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{https_listener}/captures?category=https"
+    )[1].get("total", 0) >= 2), "HTTPS captures were not recorded")
+    status, https_caps = call(
+        "GET", f"/api/transport/listeners/{https_listener}/captures"
+              f"?category=https&limit=50")
+    cap_items = https_caps.get("captures", [])
+    ok_cap = next((item for item in cap_items
+                   if item.get("method") == "GET" and item.get("path") == "/ok"), {})
+    echo_cap = next((item for item in cap_items
+                     if item.get("method") == "POST" and item.get("path") == "/echo"), {})
+    expected_url = f"https://{expected_host}/ok"
+    check(status == 200 and ok_cap.get("category") == "https" and
+          ok_cap.get("scheme") == "https" and
+          ok_cap.get("summary") == f"GET {expected_url}" and
+          ok_cap.get("url") == expected_url and
+          ok_cap.get("host") == expected_host and
+          ok_cap.get("status") == 200 and
+          https_caps.get("categories", {}).get("https", 0) >= 2,
+          f"HTTPS GET capture fields wrong: {ok_cap} / {https_caps.get('categories')}")
+    if ok_cap.get("id"):
+        status, ok_detail = call(
+            "GET", f"/api/transport/listeners/{https_listener}/captures/{ok_cap['id']}")
+        ok_detail_cap = ok_detail.get("capture", {})
+        check(status == 200 and
+              ok_detail_cap.get("responseBody", {}).get("text") == "https-ok-body" and
+              ok_detail_cap.get("requestHeaders") is not None,
+              f"HTTPS GET capture detail wrong: {ok_detail_cap}")
+    check(echo_cap.get("category") == "https" and
+          echo_cap.get("summary") ==
+          f"POST https://{expected_host}/echo" and
+          echo_cap.get("status") == 200,
+          f"HTTPS POST capture fields wrong: {echo_cap}")
+    if echo_cap.get("id"):
+        status, echo_detail = call(
+            "GET", f"/api/transport/listeners/{https_listener}/captures/{echo_cap['id']}")
+        echo_detail_cap = echo_detail.get("capture", {})
+        check(status == 200 and
+              echo_detail_cap.get("requestBody", {}).get("text") == "tls-plain-body" and
+              echo_detail_cap.get("responseBody", {}).get("text") == "tls-plain-body",
+              f"HTTPS POST capture bodies wrong: {echo_detail_cap}")
+
+    status, https_traffic = call(
+        "GET", f"/api/transport/listeners/{https_listener}/traffic?after=0")
+    traffic_events = https_traffic.get("events", [])
+    c2s_events = [item for item in traffic_events if item.get("direction") == "c2s"]
+    s2c_events = [item for item in traffic_events if item.get("direction") == "s2c"]
+    c2s_text = "".join(item.get("payload", {}).get("text", "") for item in c2s_events)
+    s2c_text = "".join(item.get("payload", {}).get("text", "") for item in s2c_events)
+    check(status == 200 and bool(c2s_events) and bool(s2c_events) and
+          "GET /ok HTTP/1.1" in c2s_text and
+          "POST /echo HTTP/1.1" in c2s_text and
+          ("HTTP/1.1 200" in s2c_text or "HTTP/1.0 200" in s2c_text) and
+          "https-ok-body" in s2c_text and
+          all(bool(item.get("payload", {}).get("hex")) for item in traffic_events),
+          f"HTTPS traffic was not decrypted plaintext: c2s={c2s_text!r} "
+          f"s2c={s2c_text!r}")
+
+    _, https_events_payload = call(
+        "GET", f"/api/transport/listeners/{https_listener}/events?after=0&limit=100")
+    tls_ready = next((item for item in https_events_payload.get("events", [])
+                      if item.get("type") == "tls-ready"), {})
+    check(bool(tls_ready) and
+          str(tls_ready.get("version", "")).startswith("TLSv1") and
+          "alpn" in tls_ready and "sni" in tls_ready,
+          f"HTTPS tls-ready event missing or wrong: {tls_ready}")
+
+    # Plaintext and binary clients fail the handshake without hurting the listener.
+    for garbage in (b"GET / HTTP/1.1\r\nHost: bad\r\n\r\n",
+                    bytes(range(16)), b"\x00\x01binary-garbage"):
+        bad_client = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+        try:
+            bad_client.sendall(garbage)
+            bad_client.settimeout(2)
+            try:
+                bad_client.recv(1024)
+            except OSError:
+                pass
+        finally:
+            bad_client.close()
+    try:
+        binary_raw = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+        binary_tls = ssl._create_unverified_context().wrap_socket(
+            binary_raw, server_hostname="localhost")
+        binary_tls.sendall(b"\x00\x01\x02binary-not-http\xff")
+        time.sleep(0.2)
+        binary_tls.close()
+    except OSError:
+        pass
+    check(wait_until(lambda: any(
+        item.get("state") == "error" and
+        ("tls" in str(item.get("error", "")).lower() or
+         "handshake" in str(item.get("error", "")).lower())
+        for item in call(
+            "GET", f"/api/transport/listeners/{https_listener}/sessions"
+        )[1].get("sessions", []))),
+          "bad TLS clients did not record session error events")
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{https_listener}"
+    )[1].get("listener", {}).get("state") == "listening"),
+          "HTTPS listener left listening after bad clients")
+    after = raw_https_request(
+        https_port,
+        b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    check(b"https-ok-body" in after,
+          f"HTTPS listener stopped serving after bad clients: {after!r}")
+
+    # Deleting the listener closes an active, idle keep-alive HTTPS session.
+    live_client = http.client.HTTPSConnection(
+        "127.0.0.1", https_port, context=ssl._create_unverified_context(), timeout=5)
+    live_client.request("GET", "/ok", headers={"Host": expected_host})
+    live_response = live_client.getresponse()
+    live_response.read()
+    status, deleted = call("DELETE", f"/api/transport/listeners/{https_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"HTTPS ephemeral listener delete failed: {deleted}")
+    try:
+        live_client.request("GET", "/ok", headers={"Host": expected_host})
+        live_client.getresponse().read()
+        live_failed = False
+    except (OSError, http.client.HTTPException):
+        live_failed = True
+    finally:
+        live_client.close()
+    check(live_failed, "deleting the HTTPS listener left an active session open")
+
+# 6b-1b. An upstream that rejects TLS fails the session without hurting the listener.
+upstream_trap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+upstream_trap.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+upstream_trap.bind(("127.0.0.1", 0))
+upstream_trap.listen(8)
+upstream_trap.settimeout(0.2)
+upstream_trap_port = upstream_trap.getsockname()[1]
+upstream_trap_stop = [False]
+
+
+def upstream_trap_loop():
+    while not upstream_trap_stop[0]:
+        try:
+            conn, _ = upstream_trap.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+threading.Thread(target=upstream_trap_loop, daemon=True).start()
+upstream_tls_fail_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-upstream-tls-fail",
+    "host": "127.0.0.1", "port": upstream_tls_fail_port,
+    "forwardHost": "127.0.0.1", "forwardPort": upstream_trap_port,
+    "intercept": "https", "sniff": True, "start": True,
+})
+upstream_tls_fail_listener = created.get("listener", "")
+check(status == 200 and bool(upstream_tls_fail_listener),
+      f"upstream TLS failure listener create failed: {created}")
+if upstream_tls_fail_listener:
+    check(wait_listener(upstream_tls_fail_listener),
+          "upstream TLS failure listener did not start")
+    try:
+        failing_client = http.client.HTTPSConnection(
+            "127.0.0.1", upstream_tls_fail_port,
+            context=ssl._create_unverified_context(), timeout=5)
+        failing_client.request("GET", "/ok", headers={"Host": "localhost"})
+        failing_client.getresponse().read()
+        failing_client.close()
+    except (OSError, http.client.HTTPException):
+        pass
+    check(wait_until(lambda: any(
+        item.get("state") == "error" and
+        "upstream tls" in str(item.get("error", "")).lower()
+        for item in call(
+            "GET", f"/api/transport/listeners/{upstream_tls_fail_listener}/sessions"
+        )[1].get("sessions", []))),
+          "upstream TLS failure did not record an upstream tls error")
+    _, upstream_fail_state = call(
+        "GET", f"/api/transport/listeners/{upstream_tls_fail_listener}")
+    check(upstream_fail_state.get("listener", {}).get("state") == "listening",
+          f"listener left listening after upstream TLS failure: "
+          f"{upstream_fail_state.get('listener')}")
+    status, deleted = call(
+        "DELETE", f"/api/transport/listeners/{upstream_tls_fail_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"upstream TLS failure listener delete failed: {deleted}")
+upstream_trap_stop[0] = True
+upstream_trap.close()
+
+# 6b-2. Custom certPem/keyPem with certificate verification.
+custom_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-custom", "host": "127.0.0.1",
+    "port": custom_port, "forwardHost": "127.0.0.1",
+    "forwardPort": https_upstream_port, "sniff": True,
+    "intercept": "https", "certPem": https_cert_pem, "keyPem": https_key_pem,
+    "start": True,
+})
+custom_listener = created.get("listener", "")
+check(status == 200 and bool(custom_listener),
+      f"custom certificate HTTPS listener create failed: {created}")
+if custom_listener:
+    check(wait_listener(custom_listener), "custom HTTPS listener did not start")
+    _, custom_snapshot = call("GET", f"/api/transport/listeners/{custom_listener}")
+    custom_text = json.dumps(custom_snapshot)
+    check(custom_snapshot.get("listener", {}).get("hasCertKey") is True and
+          "BEGIN CERTIFICATE" not in custom_text and
+          "BEGIN PRIVATE KEY" not in custom_text and
+          "certPem" not in custom_text and "keyPem" not in custom_text,
+          f"custom certificate snapshot leaked or misreported cert state: "
+          f"{custom_snapshot.get('listener')}")
+    with opener.open(base + "/api/transport/listeners", timeout=5) as list_response:
+        listener_list_text = list_response.read().decode("utf-8")
+    check("BEGIN CERTIFICATE" not in listener_list_text and
+          "BEGIN PRIVATE KEY" not in listener_list_text and
+          "certPem" not in listener_list_text and
+          "keyPem" not in listener_list_text,
+          "listener list response leaked certificate material")
+    verify_ctx = ssl.create_default_context(cafile=listener_cert)
+    verified_reply = raw_https_request(
+        custom_port,
+        b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        context=verify_ctx, server_hostname="localhost")
+    check(b"200" in verified_reply and b"https-ok-body" in verified_reply,
+          f"verified HTTPS client did not receive the response: {verified_reply!r}")
+    alpn_ctx = ssl._create_unverified_context()
+    alpn_ctx.set_alpn_protocols(["h2", "http/1.1"])
+    alpn_sock = alpn_ctx.wrap_socket(
+        socket.create_connection(("127.0.0.1", custom_port), timeout=5),
+        server_hostname="localhost")
+    check(alpn_sock.selected_alpn_protocol() == "http/1.1",
+          f"HTTPS interception selected the wrong ALPN: "
+          f"{alpn_sock.selected_alpn_protocol()}")
+    alpn_sock.close()
+    h2_only_ctx = ssl._create_unverified_context()
+    h2_only_ctx.set_alpn_protocols(["h2"])
+    h2_only_sock = h2_only_ctx.wrap_socket(
+        socket.create_connection(("127.0.0.1", custom_port), timeout=5),
+        server_hostname="localhost")
+    check(h2_only_sock.selected_alpn_protocol() is None,
+          f"HTTPS interception negotiated h2: {h2_only_sock.selected_alpn_protocol()}")
+    h2_only_sock.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{custom_listener}/captures?category=https"
+    )[1].get("total", 0) >= 1), "custom certificate HTTPS capture missing")
+    _, custom_events = call(
+        "GET", f"/api/transport/listeners/{custom_listener}/events?after=0&limit=100")
+    check(any(item.get("type") == "tls-ready" and item.get("sni") == "localhost"
+              for item in custom_events.get("events", [])),
+          f"tls-ready did not record the ClientHello SNI: "
+          f"{custom_events.get('events', [])}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{custom_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"custom HTTPS listener delete failed: {deleted}")
+
+# 6b-3. certId resolution, including an isolated child listener.
+status, imported = call("POST", "/api/tls/certificates/import", {
+    "name": "smoke-https-import", "certPem": https_cert_pem,
+    "keyPem": https_key_pem,
+})
+imported_cert_id = imported.get("certificate", {}).get("id", "")
+check(status == 200 and bool(imported_cert_id),
+      f"certificate import failed: {status} {imported}")
+if imported_cert_id:
+    iso_https_port = pick_port()
+    status, created = call("POST", "/api/transport/listeners", {
+        "transport": "tcp", "name": "smoke-https-isolated", "host": "127.0.0.1",
+        "port": iso_https_port, "forwardHost": "127.0.0.1",
+        "forwardPort": https_upstream_port, "sniff": True,
+        "intercept": "https", "certId": imported_cert_id,
+        "isolated": True, "start": True,
+    })
+    iso_https_listener = created.get("listener", "")
+    check(status == 200 and bool(iso_https_listener),
+          f"isolated certId HTTPS listener create failed: {created}")
+    if iso_https_listener:
+        check(wait_listener(iso_https_listener),
+              "isolated certId HTTPS listener did not start")
+        _, iso_snapshot = call("GET", f"/api/transport/listeners/{iso_https_listener}")
+        iso_state = iso_snapshot.get("listener", {})
+        iso_pid = iso_state.get("pid", 0)
+        check(iso_state.get("state") == "listening" and iso_pid > 0 and
+              iso_state.get("hasCertKey") is True,
+              f"isolated HTTPS snapshot wrong: {iso_state}")
+        iso_ctx = ssl.create_default_context(cafile=listener_cert)
+        iso_client = http.client.HTTPSConnection(
+            "127.0.0.1", iso_https_port, context=iso_ctx, timeout=5)
+        try:
+            iso_client.request("GET", "/ok", headers={"Host": "localhost"})
+            iso_response = iso_client.getresponse()
+            iso_body = iso_response.read()
+            check(iso_response.status == 200 and iso_body == b"https-ok-body",
+                  f"isolated certId HTTPS response mismatch: "
+                  f"{iso_response.status} {iso_body!r}")
+        finally:
+            iso_client.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{iso_https_listener}/captures"
+                  f"?category=https"
+        )[1].get("total", 0) >= 1),
+            "isolated HTTPS capture was not visible via IPC")
+        status, iso_caps = call(
+            "GET", f"/api/transport/listeners/{iso_https_listener}/captures"
+                  f"?category=https")
+        iso_cap = iso_caps.get("captures", [{}])[0] if iso_caps.get("captures") else {}
+        check(status == 200 and iso_cap.get("category") == "https" and
+              iso_cap.get("scheme") == "https" and
+              iso_cap.get("summary") == "GET https://localhost/ok" and
+              iso_cap.get("status") == 200,
+              f"isolated HTTPS capture fields wrong: {iso_caps}")
+        status, iso_traffic = call(
+            "GET", f"/api/transport/listeners/{iso_https_listener}/traffic?after=0")
+        iso_directions = {item.get("direction")
+                          for item in iso_traffic.get("events", [])}
+        iso_c2s = "".join(item.get("payload", {}).get("text", "")
+                          for item in iso_traffic.get("events", [])
+                          if item.get("direction") == "c2s")
+        check(status == 200 and {"c2s", "s2c"}.issubset(iso_directions) and
+              "GET /ok HTTP/1.1" in iso_c2s,
+              f"isolated HTTPS traffic was not plaintext via IPC: {iso_directions}")
+        status, deleted = call("DELETE",
+                               f"/api/transport/listeners/{iso_https_listener}")
+        check(status == 200 and deleted.get("ok") is True,
+              f"isolated HTTPS listener delete failed: {deleted}")
+        if os.name == "posix" and iso_pid:
+            reaped = False
+            for _ in range(80):
+                try:
+                    os.kill(iso_pid, 0)
+                except ProcessLookupError:
+                    reaped = True
+                    break
+                except PermissionError:
+                    pass
+                time.sleep(0.1)
+            check(reaped, f"isolated HTTPS child was not reaped: {iso_pid}")
+
+# 6b-4. Mismatched certificate/private key fails at start; fixing restarts it.
+mismatch_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-mismatch", "host": "127.0.0.1",
+    "port": mismatch_port, "forwardHost": "127.0.0.1",
+    "forwardPort": https_upstream_port, "intercept": "https",
+    "certPem": https_cert_pem,
+    "keyPem": open(upstream_key, "r", encoding="utf-8").read(),
+    "start": False,
+})
+mismatch_listener = created.get("listener", "")
+check(status == 200 and bool(mismatch_listener),
+      f"mismatch HTTPS listener create failed: {created}")
+if mismatch_listener:
+    status, started = call(
+        "POST", f"/api/transport/listeners/{mismatch_listener}/start")
+    error_text = str(started.get("error", "")).lower()
+    check(status == 400 and "certificate" in error_text and "key" in error_text,
+          f"mismatch certificate start should fail clearly: {status} {started}")
+    _, mismatch_state = call("GET", f"/api/transport/listeners/{mismatch_listener}")
+    check(mismatch_state.get("listener", {}).get("state") == "error" and
+          "certificate" in str(
+              mismatch_state.get("listener", {}).get("error", "")).lower(),
+          f"mismatch listener state wrong: {mismatch_state.get('listener')}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{mismatch_listener}",
+        {"certPem": https_cert_pem, "keyPem": https_key_pem})
+    check(status == 200 and patched.get("ok") is True,
+          f"PATCH certificate fix failed: {status} {patched}")
+    status, started = call(
+        "POST", f"/api/transport/listeners/{mismatch_listener}/start")
+    check(status == 200 and started.get("ok") is True,
+          f"fixed certificate listener did not start: {status} {started}")
+    check(wait_listener(mismatch_listener),
+          "fixed certificate listener is not listening")
+    fixed_reply = raw_https_request(
+        mismatch_port,
+        b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        context=ssl.create_default_context(cafile=listener_cert),
+        server_hostname="localhost")
+    check(b"https-ok-body" in fixed_reply,
+          f"fixed certificate listener did not proxy HTTPS: {fixed_reply!r}")
+    status, deleted = call("DELETE",
+                           f"/api/transport/listeners/{mismatch_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mismatch HTTPS listener delete failed: {deleted}")
+if imported_cert_id:
+    status, deleted_cert = call(
+        "DELETE", f"/api/tls/certificates/{imported_cert_id}")
+    check(status == 200 and deleted_cert.get("ok") is True,
+          f"imported certificate delete failed: {status} {deleted_cert}")
+    status, missing_cert = call(
+        "GET", f"/api/tls/certificates/{imported_cert_id}")
+    check(status == 404, f"deleted imported certificate still resolves: {status}")
+https_server.shutdown()
+https_server.server_close()
+
+# ---------------------------------------------------------------------------
+# 6c. MySQL protocol support (plain sniff, then mysql-tls in 6d).
+# ---------------------------------------------------------------------------
+MYSQL_CAP_PROTOCOL_41 = 0x00000200
+MYSQL_CAP_SECURE_CONNECTION = 0x00008000
+MYSQL_CAP_PLUGIN_AUTH = 0x00080000
+MYSQL_CAP_SSL = 0x00000800
+MYSQL_CAP_QUERY_ATTRIBUTES = 0x08000000
+MYSQL_LEGACY_CLIENT_CAPS = (MYSQL_CAP_PROTOCOL_41 | MYSQL_CAP_SECURE_CONNECTION |
+                            MYSQL_CAP_PLUGIN_AUTH)
+MYSQL_CLIENT_CAPS = MYSQL_LEGACY_CLIENT_CAPS | MYSQL_CAP_QUERY_ATTRIBUTES
+MYSQL_EOF = b"\xfe\x00\x00\x02\x00"
+
+
+def mysql_lenenc_int(value):
+    if value < 0xfb:
+        return bytes([value])
+    if value <= 0xffff:
+        return b"\xfc" + value.to_bytes(2, "little")
+    if value <= 0xffffff:
+        return b"\xfd" + value.to_bytes(3, "little")
+    return b"\xfe" + value.to_bytes(8, "little")
+
+
+def mysql_lenenc_bytes(value):
+    return mysql_lenenc_int(len(value)) + value
+
+
+def mysql_packet(seq, payload):
+    return (len(payload).to_bytes(3, "little") + bytes([seq & 0xff]) + payload)
+
+
+def mysql_recv_exact(sock, size):
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError("mysql connection closed")
+        data += chunk
+    return data
+
+
+def mysql_read_packet(sock):
+    header = mysql_recv_exact(sock, 4)
+    length = int.from_bytes(header[:3], "little")
+    seq = header[3]
+    payload = mysql_recv_exact(sock, length) if length else b""
+    return seq, payload
+
+
+def mysql_greeting(tls_capable=True):
+    flags = MYSQL_CLIENT_CAPS | (MYSQL_CAP_SSL if tls_capable else 0)
+    out = bytearray()
+    out.append(0x0a)
+    out += b"8.0.36-mock\x00"
+    out += (42).to_bytes(4, "little")
+    out += b"12345678"
+    out.append(0)
+    out += (flags & 0xffff).to_bytes(2, "little")
+    out.append(0x21)
+    out += (0x0002).to_bytes(2, "little")
+    out += ((flags >> 16) & 0xffff).to_bytes(2, "little")
+    out.append(21)
+    out += b"\x00" * 10
+    out += b"abcdefghijkl\x00"
+    out += b"mysql_native_password\x00"
+    return bytes(out)
+
+
+def mysql_ssl_request(caps):
+    out = bytearray()
+    out += (caps | MYSQL_CAP_SSL).to_bytes(4, "little")
+    out += (16 * 1024 * 1024).to_bytes(4, "little")
+    out.append(0x21)
+    out += b"\x00" * 23
+    return bytes(out)
+
+
+def mysql_handshake_response(caps):
+    out = bytearray()
+    out += (caps & ~MYSQL_CAP_SSL).to_bytes(4, "little")
+    out += (16 * 1024 * 1024).to_bytes(4, "little")
+    out.append(0x21)
+    out += b"\x00" * 23
+    out += b"root\x00"
+    out += b"\x00"
+    out += b"mysql_native_password\x00"
+    return bytes(out)
+
+
+def mysql_ok(affected=0, last_id=0, warnings=0):
+    return (b"\x00" + mysql_lenenc_int(affected) + mysql_lenenc_int(last_id) +
+            b"\x02\x00" + warnings.to_bytes(2, "little"))
+
+
+def mysql_err(code, message):
+    return (b"\xff" + code.to_bytes(2, "little") + b"#42000" +
+            message.encode("utf-8"))
+
+
+def mysql_coldef(name):
+    encoded = name if isinstance(name, bytes) else name.encode("utf-8")
+    return (mysql_lenenc_bytes(b"def") + mysql_lenenc_bytes(b"") +
+            mysql_lenenc_bytes(b"") + mysql_lenenc_bytes(b"") +
+            mysql_lenenc_bytes(encoded) + mysql_lenenc_bytes(encoded) +
+            b"\x0c\x21\x00" + (255).to_bytes(4, "little") + b"\xfd\x00\x00\x00\x00\x00")
+
+
+def mysql_row(values):
+    return b"".join(mysql_lenenc_bytes(v if isinstance(v, bytes) else str(v).encode())
+                    for v in values)
+
+
+def mysql_parse_lenenc_int(data, pos):
+    first = data[pos]
+    if first < 0xfb:
+        return first, pos + 1
+    if first == 0xfc:
+        return int.from_bytes(data[pos + 1:pos + 3], "little"), pos + 3
+    if first == 0xfd:
+        return int.from_bytes(data[pos + 1:pos + 4], "little"), pos + 4
+    if first == 0xfe:
+        return int.from_bytes(data[pos + 1:pos + 9], "little"), pos + 9
+    return None, pos + 1
+
+
+def mysql_parse_row(data):
+    pos = 0
+    values = []
+    while pos < len(data):
+        if data[pos] == 0xfb:
+            values.append(None)
+            pos += 1
+            continue
+        length, pos = mysql_parse_lenenc_int(data, pos)
+        values.append(data[pos:pos + length].decode("utf-8", "replace"))
+        pos += length
+    return values
+
+
+def mysql_parse_coldef_name(data):
+    pos = 0
+    name = ""
+    for index in range(6):
+        length, pos = mysql_parse_lenenc_int(data, pos)
+        field = data[pos:pos + length]
+        pos += length
+        if index == 4:
+            name = field.decode("utf-8", "replace")
+    return name
+
+
+def mysql_read_response(sock):
+    seq, first = mysql_read_packet(sock)
+    if not first:
+        return {"kind": "empty"}
+    if first[0] == 0x00:
+        affected, pos = mysql_parse_lenenc_int(first, 1)
+        last_id, pos = mysql_parse_lenenc_int(first, pos)
+        warnings = int.from_bytes(first[pos + 2:pos + 4], "little") if len(first) >= pos + 4 else 0
+        return {"kind": "ok", "affectedRows": affected, "lastInsertId": last_id,
+                "warnings": warnings}
+    if first[0] == 0xff:
+        code = int.from_bytes(first[1:3], "little")
+        pos = 3
+        if len(first) > pos and first[pos:pos + 1] == b"#":
+            pos += 6
+        return {"kind": "err", "errorCode": code,
+                "message": first[pos:].decode("utf-8", "replace")}
+    column_count = first[0]
+    columns = []
+    for _ in range(column_count):
+        _, payload = mysql_read_packet(sock)
+        columns.append(mysql_parse_coldef_name(payload))
+    _, terminator = mysql_read_packet(sock)
+    rows = []
+    while True:
+        _, payload = mysql_read_packet(sock)
+        if payload and payload[0] == 0xfe and len(payload) < 9:
+            break
+        rows.append(mysql_parse_row(payload))
+    return {"kind": "result", "columns": columns, "rows": rows}
+
+
+def mysql_send_query(sock, sql, seq=0, query_attributes=True):
+    body = b"\x03"
+    if query_attributes:
+        body += mysql_lenenc_int(0) + mysql_lenenc_int(1)
+    body += sql.encode("utf-8")
+    sock.sendall(mysql_packet(seq, body))
+
+
+def mysql_decode_query_body(body, client_caps):
+    if not (client_caps & MYSQL_CAP_QUERY_ATTRIBUTES):
+        return body
+    if not body:
+        raise ValueError("empty mysql query body")
+    parameter_count, pos = mysql_parse_lenenc_int(body, 0)
+    if parameter_count is None or pos >= len(body):
+        raise ValueError("truncated mysql query attributes")
+    parameter_set_count, pos = mysql_parse_lenenc_int(body, pos)
+    if parameter_count != 0 or parameter_set_count != 1:
+        raise ValueError(
+            f"unsupported mock query attributes: {parameter_count}/"
+            f"{parameter_set_count}")
+    return body[pos:]
+
+
+def mysql_login(sock, use_tls=False, ssl_context=None, server_hostname=None,
+                tls_after_greeting=False, caps=MYSQL_CLIENT_CAPS):
+    mseq, greeting = mysql_read_packet(sock)
+    if not greeting or greeting[0] != 0x0a:
+        raise RuntimeError(f"unexpected mysql greeting: {greeting!r}")
+    if use_tls:
+        sock.sendall(mysql_packet(mseq + 1, mysql_ssl_request(caps)))
+        if tls_after_greeting:
+            return sock
+        sock = (ssl_context or ssl._create_unverified_context()).wrap_socket(
+            sock, server_hostname=server_hostname)
+        sock.sendall(mysql_packet(mseq + 2, mysql_handshake_response(caps)))
+    else:
+        sock.sendall(mysql_packet(mseq + 1, mysql_handshake_response(caps)))
+    _, reply = mysql_read_packet(sock)
+    if not reply or reply[0] != 0x00:
+        raise RuntimeError(f"mysql auth failed: {reply!r}")
+    return sock
+
+
+class MockMysqlServer:
+    def __init__(self, certfile=None, keyfile=None, tls_support=True):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.received = []
+        self.tls_support = tls_support
+        self.ssl_context = None
+        if certfile and keyfile:
+            self.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.ssl_context.load_cert_chain(certfile, keyfile)
+        self.stopped = False
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stopped = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _accept_loop(self):
+        while not self.stopped:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(10)
+            conn.sendall(mysql_packet(0, mysql_greeting(self.tls_support and
+                                                        self.ssl_context is not None)))
+            seq, payload = mysql_read_packet(conn)
+            client_caps = (int.from_bytes(payload[:4], "little")
+                           if len(payload) >= 4 else 0)
+            if len(payload) == 32 and (client_caps & MYSQL_CAP_SSL):
+                if self.ssl_context is None:
+                    return
+                conn = self.ssl_context.wrap_socket(conn, server_side=True)
+                seq, payload = mysql_read_packet(conn)
+                client_caps = (int.from_bytes(payload[:4], "little")
+                               if len(payload) >= 4 else 0)
+            conn.sendall(mysql_packet((seq + 1) & 0xff, mysql_ok()))
+            while not self.stopped:
+                seq, payload = mysql_read_packet(conn)
+                if not payload:
+                    continue
+                command = payload[0]
+                body = payload[1:]
+                next_seq = (seq + 1) & 0xff
+                if command == 0x01:
+                    break
+                if command == 0x02:
+                    self.received.append(("init_db", body.decode("utf-8", "replace")))
+                    conn.sendall(mysql_packet(next_seq, mysql_ok()))
+                    continue
+                if command != 0x03:
+                    conn.sendall(mysql_packet(next_seq, mysql_ok()))
+                    continue
+                body = mysql_decode_query_body(body, client_caps)
+                sql = body.decode("utf-8", "replace")
+                self.received.append(("query", sql))
+                if sql == "SELECT 1":
+                    cur = next_seq
+                    conn.sendall(mysql_packet(cur, b"\x01"))
+                    conn.sendall(mysql_packet((cur + 1) & 0xff, mysql_coldef(b"1")))
+                    conn.sendall(mysql_packet((cur + 2) & 0xff, MYSQL_EOF))
+                    conn.sendall(mysql_packet((cur + 3) & 0xff, mysql_row([b"1"])))
+                    conn.sendall(mysql_packet((cur + 4) & 0xff, MYSQL_EOF))
+                elif sql == "SELECT a, b":
+                    cur = next_seq
+                    conn.sendall(mysql_packet(cur, b"\x02"))
+                    conn.sendall(mysql_packet((cur + 1) & 0xff, mysql_coldef(b"a")))
+                    conn.sendall(mysql_packet((cur + 2) & 0xff, mysql_coldef(b"b")))
+                    conn.sendall(mysql_packet((cur + 3) & 0xff, MYSQL_EOF))
+                    conn.sendall(mysql_packet((cur + 4) & 0xff, mysql_row([b"1", b"2"])))
+                    conn.sendall(mysql_packet((cur + 5) & 0xff, mysql_row([b"3", b"4"])))
+                    conn.sendall(mysql_packet((cur + 6) & 0xff, MYSQL_EOF))
+                elif sql == "SELECT bad":
+                    conn.sendall(mysql_packet(next_seq, mysql_err(1064, "syntax error")))
+                elif sql.upper().startswith("INSERT"):
+                    conn.sendall(mysql_packet(
+                        next_seq, mysql_ok(affected=2, last_id=7, warnings=1)))
+                else:
+                    conn.sendall(mysql_packet(next_seq, mysql_ok()))
+        except (OSError, EOFError, ssl.SSLError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def traffic_bytes(events, direction):
+    data = b""
+    for item in events:
+        if item.get("direction") != direction:
+            continue
+        payload = item.get("payload", {})
+        try:
+            data += bytes.fromhex(payload.get("hex", "").replace(" ", ""))
+        except ValueError:
+            pass
+    return data
+
+
+# 6c-1. Plain MySQL sniffing through a forwarding listener.
+mysql_plain_server = MockMysqlServer(tls_support=False)
+mysql_plain_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-plain", "host": "127.0.0.1",
+    "port": mysql_plain_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_plain_server.port, "sniff": True, "start": True,
+})
+mysql_plain_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_plain_listener),
+      f"plain MySQL listener create failed: {created}")
+if mysql_plain_listener:
+    check(wait_listener(mysql_plain_listener), "plain MySQL listener did not start")
+    try:
+        sock = mysql_login(socket.create_connection(("127.0.0.1", mysql_plain_port),
+                                                    timeout=5))
+        mysql_send_query(sock, "SELECT 1")
+        rs = mysql_read_response(sock)
+        check(rs.get("kind") == "result" and rs.get("rows") == [["1"]] and
+              rs.get("columns") == ["1"],
+              f"plain MySQL SELECT 1 response wrong: {rs}")
+        mysql_send_query(sock, "INSERT INTO t VALUES (1), (2)")
+        insert_reply = mysql_read_response(sock)
+        check(insert_reply.get("kind") == "ok" and
+              insert_reply.get("affectedRows") == 2,
+              f"plain MySQL INSERT response wrong: {insert_reply}")
+        mysql_send_query(sock, "SELECT bad")
+        bad_reply = mysql_read_response(sock)
+        check(bad_reply.get("kind") == "err" and
+              bad_reply.get("errorCode") == 1064 and
+              bad_reply.get("message") == "syntax error",
+              f"plain MySQL ERR response wrong: {bad_reply}")
+        sock.sendall(mysql_packet(0, b"\x02mydb"))
+        init_reply = mysql_read_response(sock)
+        check(init_reply.get("kind") == "ok", f"plain MySQL COM_INIT_DB failed: {init_reply}")
+        sock.close()
+        legacy_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_plain_port), timeout=5),
+            caps=MYSQL_LEGACY_CLIENT_CAPS)
+        mysql_send_query(legacy_sock, "SELECT legacy", query_attributes=False)
+        legacy_reply = mysql_read_response(legacy_sock)
+        check(legacy_reply.get("kind") == "ok",
+              f"plain MySQL legacy query response wrong: {legacy_reply}")
+        legacy_sock.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
+                  f"?category=plain-mysql"
+        )[1].get("total", 0) >= 5),
+            "plain MySQL captures were not recorded")
+        status, plain_caps = call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
+                  f"?category=plain-mysql&limit=50")
+        plain_items = plain_caps.get("captures", [])
+        by_sql = {item.get("sql", ""): item for item in plain_items}
+        select_cap = by_sql.get("SELECT 1", {})
+        insert_cap = by_sql.get("INSERT INTO t VALUES (1), (2)", {})
+        bad_cap = by_sql.get("SELECT bad", {})
+        init_cap = by_sql.get("", {})
+        legacy_cap = by_sql.get("SELECT legacy", {})
+        check(status == 200 and plain_caps.get("categories", {}).get("plain-mysql", 0) >= 5 and
+              plain_caps.get("categories", {}).get("mysql-tls", 0) == 0,
+              f"plain MySQL categories wrong: {plain_caps.get('categories')}")
+        check(not any(str(item.get("sql", "")).startswith("\x00\x01")
+                      for item in plain_items),
+              f"plain MySQL capture SQL kept query-attributes prefix: {plain_items}")
+        check(select_cap.get("command") == "query" and select_cap.get("ok") is True and
+              select_cap.get("rowCount") == 1 and select_cap.get("columnCount") == 1 and
+              select_cap.get("summary") == "SELECT 1" and
+              select_cap.get("columns") == ["1"],
+              f"plain MySQL SELECT 1 capture wrong: {select_cap}")
+        check(legacy_cap.get("command") == "query" and legacy_cap.get("ok") is True and
+              legacy_cap.get("summary") == "SELECT legacy",
+              f"plain MySQL legacy capture wrong: {legacy_cap}")
+        check(insert_cap.get("ok") is True and insert_cap.get("affectedRows") == 2 and
+              insert_cap.get("lastInsertId") == 7 and insert_cap.get("warnings") == 1,
+              f"plain MySQL INSERT capture wrong: {insert_cap}")
+        check(bad_cap.get("ok") is False and bad_cap.get("errorCode") == 1064 and
+              bad_cap.get("errorMessage") == "syntax error",
+              f"plain MySQL ERR capture wrong: {bad_cap}")
+        check(init_cap.get("command") == "init_db" and init_cap.get("database") == "mydb" and
+              init_cap.get("summary") == "USE mydb",
+              f"plain MySQL init_db capture wrong: {init_cap}")
+        check(("query", "SELECT 1") in mysql_plain_server.received and
+              ("query", "SELECT bad") in mysql_plain_server.received,
+              f"plain MySQL upstream did not see SQL: {mysql_plain_server.received}")
+        if select_cap.get("id"):
+            status, detail = call(
+                "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures/"
+                      f"{select_cap['id']}")
+            detail_cap = detail.get("capture", {})
+            check(status == 200 and detail_cap.get("category") == "plain-mysql" and
+                  detail_cap.get("sql") == "SELECT 1" and
+                  detail_cap.get("command") == "query" and
+                  detail_cap.get("rowCount") == 1 and
+                  detail_cap.get("columnCount") == 1 and
+                  detail_cap.get("columns") == ["1"] and
+                  detail_cap.get("requestBytes", 0) > 0 and
+                  detail_cap.get("responseBytes", 0) > 0 and
+                  "durationMs" in detail_cap,
+                  f"plain MySQL capture detail wrong: {detail_cap}")
+            export_request = urllib.request.Request(
+                base + f"/api/transport/listeners/{mysql_plain_listener}/captures/"
+                       f"{select_cap['id']}/export?format=text")
+            with opener.open(export_request, timeout=5) as export_response:
+                export_text = export_response.read().decode("utf-8")
+                check(export_response.status == 200 and
+                      "sql: SELECT 1" in export_text and
+                      "uvscope-capture-plain-mysql-" in
+                      export_response.headers.get("Content-Disposition", ""),
+                      f"plain MySQL text export wrong: {export_text!r}")
+        status, search = call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
+                  f"?category=plain-mysql&q=syntax")
+        check(status == 200 and search.get("total", 0) >= 1 and
+              search["captures"][0].get("sql") == "SELECT bad",
+              f"plain MySQL capture search failed: {search}")
+        status, traffic = call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/traffic?after=0")
+        c2s_plain = traffic_bytes(traffic.get("events", []), "c2s")
+        s2c_plain = traffic_bytes(traffic.get("events", []), "s2c")
+        check(status == 200 and b"SELECT 1" in c2s_plain and
+              b"syntax error" in s2c_plain,
+              f"plain MySQL traffic missing plaintext: c2s={c2s_plain[:80]!r}")
+    except Exception as error:
+        check(False, f"plain MySQL listener test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_plain_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"plain MySQL listener delete failed: {deleted}")
+mysql_plain_server.close()
+
+# ---------------------------------------------------------------------------
+# 6d. MySQL TLS interception (intercept="mysql-tls").
+# ---------------------------------------------------------------------------
+mysql_tls_upstream = MockMysqlServer(certfile=upstream_cert, keyfile=upstream_key,
+                                     tls_support=True)
+
+# 6d-1. Ephemeral certificate, full TLS MITM flow and captures/traffic.
+mysql_tls_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls", "host": "127.0.0.1",
+    "port": mysql_tls_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "start": True,
+})
+mysql_tls_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_tls_listener),
+      f"mysql-tls listener create failed: {created}")
+if mysql_tls_listener:
+    check(wait_listener(mysql_tls_listener), "mysql-tls listener did not start")
+    _, tls_snapshot = call("GET", f"/api/transport/listeners/{mysql_tls_listener}")
+    tls_listener_state = tls_snapshot.get("listener", {})
+    tls_snapshot_text = json.dumps(tls_snapshot)
+    check(tls_listener_state.get("intercept") == "mysql-tls" and
+          tls_listener_state.get("hasCertKey") is False and
+          "BEGIN CERTIFICATE" not in tls_snapshot_text and
+          "BEGIN PRIVATE KEY" not in tls_snapshot_text,
+          f"ephemeral mysql-tls snapshot wrong: {tls_listener_state}")
+    try:
+        mysql_tls_upstream.received.clear()
+        tls_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_tls_port), timeout=5),
+            use_tls=True)
+        mysql_send_query(tls_sock, "SELECT 1")
+        tls_rs = mysql_read_response(tls_sock)
+        check(tls_rs.get("kind") == "result" and tls_rs.get("rows") == [["1"]] and
+              tls_rs.get("columns") == ["1"],
+              f"mysql-tls SELECT 1 response wrong: {tls_rs}")
+        mysql_send_query(tls_sock, "SELECT a, b")
+        tls_multi = mysql_read_response(tls_sock)
+        check(tls_multi.get("kind") == "result" and
+              tls_multi.get("rows") == [["1", "2"], ["3", "4"]] and
+              tls_multi.get("columns") == ["a", "b"],
+              f"mysql-tls multi-column response wrong: {tls_multi}")
+        mysql_send_query(tls_sock, "INSERT INTO t VALUES (1), (2)")
+        tls_insert = mysql_read_response(tls_sock)
+        check(tls_insert.get("kind") == "ok" and
+              tls_insert.get("affectedRows") == 2 and
+              tls_insert.get("lastInsertId") == 7,
+              f"mysql-tls INSERT response wrong: {tls_insert}")
+        mysql_send_query(tls_sock, "SELECT bad")
+        tls_bad = mysql_read_response(tls_sock)
+        check(tls_bad.get("kind") == "err" and
+              tls_bad.get("errorCode") == 1064 and
+              tls_bad.get("message") == "syntax error",
+              f"mysql-tls ERR response wrong: {tls_bad}")
+        tls_sock.sendall(mysql_packet(0, b"\x02otherdb"))
+        tls_init = mysql_read_response(tls_sock)
+        check(tls_init.get("kind") == "ok", f"mysql-tls COM_INIT_DB failed: {tls_init}")
+        tls_sock.close()
+        upstream_sql = [body for command, body in mysql_tls_upstream.received]
+        expected_sql = ["SELECT 1", "SELECT a, b", "INSERT INTO t VALUES (1), (2)",
+                        "SELECT bad"]
+        check([sql for sql in upstream_sql if sql in expected_sql] == expected_sql,
+              f"mysql-tls upstream SQL mismatch: {mysql_tls_upstream.received}")
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures"
+                  f"?category=mysql-tls"
+        )[1].get("total", 0) >= 5),
+            "mysql-tls captures were not recorded")
+        status, tls_caps = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures"
+                  f"?category=mysql-tls&limit=50")
+        tls_items = tls_caps.get("captures", [])
+        tls_by_sql = {item.get("sql", ""): item for item in tls_items}
+        tls_select = tls_by_sql.get("SELECT 1", {})
+        tls_select_multi = tls_by_sql.get("SELECT a, b", {})
+        tls_insert_cap = tls_by_sql.get("INSERT INTO t VALUES (1), (2)", {})
+        tls_bad_cap = tls_by_sql.get("SELECT bad", {})
+        tls_init_cap = tls_by_sql.get("", {})
+        check(status == 200 and
+              tls_caps.get("categories", {}).get("mysql-tls", 0) >= 5 and
+              tls_caps.get("categories", {}).get("plain-mysql", 0) == 0,
+              f"mysql-tls categories wrong: {tls_caps.get('categories')}")
+        check(not any(str(item.get("sql", "")).startswith("\x00\x01")
+                      for item in tls_items),
+              f"mysql-tls capture SQL kept query-attributes prefix: {tls_items}")
+        check(tls_select.get("category") == "mysql-tls" and
+              tls_select.get("command") == "query" and
+              tls_select.get("ok") is True and
+              tls_select.get("rowCount") == 1 and
+              tls_select.get("columnCount") == 1 and
+              tls_select.get("columns") == ["1"] and
+              tls_select.get("summary") == "SELECT 1",
+              f"mysql-tls SELECT 1 capture wrong: {tls_select}")
+        check(tls_select_multi.get("ok") is True and
+              tls_select_multi.get("rowCount") == 2 and
+              tls_select_multi.get("columnCount") == 2 and
+              tls_select_multi.get("columns") == ["a", "b"],
+              f"mysql-tls multi capture wrong: {tls_select_multi}")
+        check(tls_insert_cap.get("ok") is True and
+              tls_insert_cap.get("affectedRows") == 2 and
+              tls_insert_cap.get("lastInsertId") == 7 and
+              tls_insert_cap.get("warnings") == 1,
+              f"mysql-tls INSERT capture wrong: {tls_insert_cap}")
+        check(tls_bad_cap.get("ok") is False and
+              tls_bad_cap.get("errorCode") == 1064 and
+              tls_bad_cap.get("errorMessage") == "syntax error",
+              f"mysql-tls ERR capture wrong: {tls_bad_cap}")
+        check(tls_init_cap.get("command") == "init_db" and
+              tls_init_cap.get("database") == "otherdb" and
+              tls_init_cap.get("summary") == "USE otherdb",
+              f"mysql-tls init_db capture wrong: {tls_init_cap}")
+        if tls_select.get("id"):
+            status, tls_detail = call(
+                "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures/"
+                      f"{tls_select['id']}")
+            tls_detail_cap = tls_detail.get("capture", {})
+            check(status == 200 and tls_detail_cap.get("category") == "mysql-tls" and
+                  tls_detail_cap.get("sql") == "SELECT 1" and
+                  tls_detail_cap.get("command") == "query" and
+                  tls_detail_cap.get("ok") is True and
+                  tls_detail_cap.get("rowCount") == 1 and
+                  tls_detail_cap.get("columnCount") == 1 and
+                  tls_detail_cap.get("columns") == ["1"] and
+                  tls_detail_cap.get("requestBytes", 0) > 0 and
+                  tls_detail_cap.get("responseBytes", 0) > 0 and
+                  "durationMs" in tls_detail_cap,
+                  f"mysql-tls capture detail wrong: {tls_detail_cap}")
+            export_req = urllib.request.Request(
+                base + f"/api/transport/listeners/{mysql_tls_listener}/captures/"
+                       f"{tls_select['id']}/export?format=json")
+            with opener.open(export_req, timeout=5) as export_resp:
+                exported = json.loads(export_resp.read())
+                check(export_resp.status == 200 and
+                      exported.get("sql") == "SELECT 1" and
+                      "uvscope-capture-mysql-tls-" in
+                      export_resp.headers.get("Content-Disposition", ""),
+                      f"mysql-tls JSON export wrong: {exported}")
+        status, tls_search = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures"
+                  f"?category=mysql-tls&q=syntax")
+        check(status == 200 and tls_search.get("total", 0) >= 1 and
+              tls_search["captures"][0].get("sql") == "SELECT bad",
+              f"mysql-tls capture search failed: {tls_search}")
+        status, tls_traffic = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/traffic?after=0")
+        tls_events = tls_traffic.get("events", [])
+        tls_c2s = traffic_bytes(tls_events, "c2s")
+        tls_s2c = traffic_bytes(tls_events, "s2c")
+        check(status == 200 and b"SELECT 1" in tls_c2s and
+              b"INSERT INTO t VALUES (1), (2)" in tls_c2s and
+              b"syntax error" in tls_s2c and b"8.0.36-mock" in tls_s2c,
+              f"mysql-tls traffic is not decrypted plaintext: "
+              f"c2s={tls_c2s[:120]!r} s2c={tls_s2c[:120]!r}")
+        check(b"\x16\x03\x01" not in tls_c2s and b"\x16\x03\x01" not in tls_s2c,
+              "mysql-tls traffic leaked TLS ciphertext")
+        _, tls_events_payload = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/events?after=0&limit=200")
+        tls_ready_event = next(
+            (item for item in tls_events_payload.get("events", [])
+             if item.get("type") == "tls-ready"), {})
+        check(bool(tls_ready_event) and
+              str(tls_ready_event.get("version", "")).startswith("TLSv1") and
+              "alpn" in tls_ready_event and "sni" in tls_ready_event and
+              bool(tls_ready_event.get("sessionId")),
+              f"mysql-tls tls-ready event wrong: {tls_ready_event}")
+    except Exception as error:
+        check(False, f"mysql-tls listener test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_tls_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls listener delete failed: {deleted}")
+
+# 6d-2. Non-SSLRequest client falls back to plaintext MySQL (plain-mysql).
+mysql_fallback_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-fallback", "host": "127.0.0.1",
+    "port": mysql_fallback_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "start": True,
+})
+mysql_fallback_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_fallback_listener),
+      f"mysql-tls fallback listener create failed: {created}")
+if mysql_fallback_listener:
+    check(wait_listener(mysql_fallback_listener),
+          "mysql-tls fallback listener did not start")
+    try:
+        plain_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_fallback_port), timeout=5),
+            use_tls=False)
+        mysql_send_query(plain_sock, "SELECT 1")
+        plain_rs = mysql_read_response(plain_sock)
+        check(plain_rs.get("kind") == "result" and plain_rs.get("rows") == [["1"]],
+              f"mysql-tls plaintext fallback response wrong: {plain_rs}")
+        plain_sock.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_fallback_listener}/captures"
+                  f"?category=plain-mysql"
+        )[1].get("total", 0) >= 1),
+            "mysql-tls plaintext fallback capture missing")
+        _, fallback_caps = call(
+            "GET", f"/api/transport/listeners/{mysql_fallback_listener}/captures")
+        check(fallback_caps.get("categories", {}).get("plain-mysql", 0) >= 1 and
+              fallback_caps.get("categories", {}).get("mysql-tls", 0) == 0,
+              f"mysql-tls fallback categories wrong: "
+              f"{fallback_caps.get('categories')}")
+    except Exception as error:
+        check(False, f"mysql-tls fallback test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_fallback_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls fallback listener delete failed: {deleted}")
+
+# 6d-3. Custom certPem/keyPem verified by the client, plus certId + isolated.
+mysql_custom_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-custom", "host": "127.0.0.1",
+    "port": mysql_custom_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "certPem": https_cert_pem,
+    "keyPem": https_key_pem, "start": True,
+})
+mysql_custom_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_custom_listener),
+      f"custom certificate mysql-tls listener create failed: {created}")
+if mysql_custom_listener:
+    check(wait_listener(mysql_custom_listener),
+          "custom certificate mysql-tls listener did not start")
+    _, custom_mysql_snapshot = call(
+        "GET", f"/api/transport/listeners/{mysql_custom_listener}")
+    custom_mysql_text = json.dumps(custom_mysql_snapshot)
+    check(custom_mysql_snapshot.get("listener", {}).get("hasCertKey") is True and
+          "BEGIN CERTIFICATE" not in custom_mysql_text and
+          "BEGIN PRIVATE KEY" not in custom_mysql_text and
+          "certPem" not in custom_mysql_text and "keyPem" not in custom_mysql_text,
+          f"custom mysql-tls snapshot leaked cert state: "
+          f"{custom_mysql_snapshot.get('listener')}")
+    try:
+        verify_mysql_ctx = ssl.create_default_context(cafile=listener_cert)
+        custom_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_custom_port), timeout=5),
+            use_tls=True, ssl_context=verify_mysql_ctx,
+            server_hostname="localhost")
+        mysql_send_query(custom_sock, "SELECT 1")
+        custom_rs = mysql_read_response(custom_sock)
+        check(custom_rs.get("kind") == "result" and custom_rs.get("rows") == [["1"]],
+              f"verified mysql-tls client response wrong: {custom_rs}")
+        custom_sock.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_custom_listener}/captures"
+                  f"?category=mysql-tls"
+        )[1].get("total", 0) >= 1),
+            "custom certificate mysql-tls capture missing")
+    except Exception as error:
+        check(False, f"custom certificate mysql-tls test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_custom_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"custom mysql-tls listener delete failed: {deleted}")
+
+status, imported = call("POST", "/api/tls/certificates/import", {
+    "name": "smoke-mysql-import", "certPem": https_cert_pem,
+    "keyPem": https_key_pem,
+})
+mysql_imported_cert_id = imported.get("certificate", {}).get("id", "")
+check(status == 200 and bool(mysql_imported_cert_id),
+      f"mysql certificate import failed: {status} {imported}")
+if mysql_imported_cert_id:
+    iso_mysql_port = pick_port()
+    status, created = call("POST", "/api/transport/listeners", {
+        "transport": "tcp", "name": "smoke-mysql-tls-isolated",
+        "host": "127.0.0.1", "port": iso_mysql_port,
+        "forwardHost": "127.0.0.1", "forwardPort": mysql_tls_upstream.port,
+        "sniff": True, "intercept": "mysql-tls",
+        "certId": mysql_imported_cert_id, "isolated": True, "start": True,
+    })
+    iso_mysql_listener = created.get("listener", "")
+    check(status == 200 and bool(iso_mysql_listener),
+          f"isolated mysql-tls listener create failed: {created}")
+    if iso_mysql_listener:
+        check(wait_listener(iso_mysql_listener),
+              "isolated mysql-tls listener did not start")
+        _, iso_mysql_snapshot = call(
+            "GET", f"/api/transport/listeners/{iso_mysql_listener}")
+        iso_mysql_state = iso_mysql_snapshot.get("listener", {})
+        iso_mysql_pid = iso_mysql_state.get("pid", 0)
+        check(iso_mysql_state.get("state") == "listening" and
+              iso_mysql_pid > 0 and iso_mysql_state.get("isolated") is True and
+              iso_mysql_state.get("hasCertKey") is True,
+              f"isolated mysql-tls snapshot wrong: {iso_mysql_state}")
+        try:
+            iso_verify_ctx = ssl.create_default_context(cafile=listener_cert)
+            iso_mysql_sock = mysql_login(
+                socket.create_connection(("127.0.0.1", iso_mysql_port), timeout=5),
+                use_tls=True, ssl_context=iso_verify_ctx,
+                server_hostname="localhost")
+            mysql_send_query(iso_mysql_sock, "SELECT 1")
+            iso_mysql_rs = mysql_read_response(iso_mysql_sock)
+            check(iso_mysql_rs.get("kind") == "result" and
+                  iso_mysql_rs.get("rows") == [["1"]],
+                  f"isolated mysql-tls query failed: {iso_mysql_rs}")
+            iso_mysql_sock.close()
+            check(wait_until(lambda: call(
+                "GET", f"/api/transport/listeners/{iso_mysql_listener}/captures"
+                      f"?category=mysql-tls"
+            )[1].get("total", 0) >= 1),
+                "isolated mysql-tls capture was not visible via IPC")
+            status, iso_mysql_caps = call(
+                "GET", f"/api/transport/listeners/{iso_mysql_listener}/captures"
+                      f"?category=mysql-tls")
+            iso_mysql_cap = (iso_mysql_caps.get("captures") or [{}])[0]
+            check(status == 200 and iso_mysql_cap.get("category") == "mysql-tls" and
+                  iso_mysql_cap.get("sql") == "SELECT 1" and
+                  iso_mysql_cap.get("ok") is True and
+                  iso_mysql_cap.get("rowCount") == 1,
+                  f"isolated mysql-tls capture fields wrong: {iso_mysql_caps}")
+            status, iso_mysql_traffic = call(
+                "GET", f"/api/transport/listeners/{iso_mysql_listener}/traffic?after=0")
+            iso_mysql_c2s = traffic_bytes(iso_mysql_traffic.get("events", []), "c2s")
+            check(status == 200 and b"SELECT 1" in iso_mysql_c2s,
+                  f"isolated mysql-tls traffic is not plaintext over IPC: "
+                  f"{iso_mysql_c2s[:80]!r}")
+        except Exception as error:
+            check(False, f"isolated mysql-tls test raised: {error!r}")
+        status, deleted = call(
+            "DELETE", f"/api/transport/listeners/{iso_mysql_listener}")
+        check(status == 200 and deleted.get("ok") is True,
+              f"isolated mysql-tls listener delete failed: {deleted}")
+        if os.name == "posix" and iso_mysql_pid:
+            reaped = False
+            for _ in range(80):
+                try:
+                    os.kill(iso_mysql_pid, 0)
+                except ProcessLookupError:
+                    reaped = True
+                    break
+                except PermissionError:
+                    pass
+                time.sleep(0.1)
+            check(reaped, f"isolated mysql-tls child was not reaped: {iso_mysql_pid}")
+    status, deleted_cert = call(
+        "DELETE", f"/api/tls/certificates/{mysql_imported_cert_id}")
+    check(status == 200 and deleted_cert.get("ok") is True,
+          f"mysql imported certificate delete failed: {status} {deleted_cert}")
+
+# 6d-4. Error paths: mismatched cert/key, garbage clients, upstream TLS failure.
+mysql_bad_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-mismatch", "host": "127.0.0.1",
+    "port": mysql_bad_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "intercept": "mysql-tls",
+    "certPem": https_cert_pem,
+    "keyPem": open(upstream_key, "r", encoding="utf-8").read(),
+    "start": False,
+})
+mysql_mismatch_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_mismatch_listener),
+      f"mismatch mysql-tls listener create failed: {created}")
+if mysql_mismatch_listener:
+    status, started = call(
+        "POST", f"/api/transport/listeners/{mysql_mismatch_listener}/start")
+    error_text = str(started.get("error", "")).lower()
+    check(status == 400 and "certificate" in error_text and "key" in error_text,
+          f"mismatch mysql-tls start should fail clearly: {status} {started}")
+    _, mismatch_state = call(
+        "GET", f"/api/transport/listeners/{mysql_mismatch_listener}")
+    check(mismatch_state.get("listener", {}).get("state") == "error" and
+          "certificate" in str(
+              mismatch_state.get("listener", {}).get("error", "")).lower(),
+          f"mismatch mysql-tls state wrong: {mismatch_state.get('listener')}")
+    status, deleted = call(
+        "DELETE", f"/api/transport/listeners/{mysql_mismatch_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mismatch mysql-tls listener delete failed: {deleted}")
+
+mysql_garbage_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-garbage", "host": "127.0.0.1",
+    "port": mysql_garbage_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "start": True,
+})
+mysql_garbage_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_garbage_listener),
+      f"mysql-tls garbage listener create failed: {created}")
+if mysql_garbage_listener:
+    check(wait_listener(mysql_garbage_listener),
+          "mysql-tls garbage listener did not start")
+    try:
+        bad1 = socket.create_connection(("127.0.0.1", mysql_garbage_port), timeout=5)
+        try:
+            mysql_read_packet(bad1)
+        except (EOFError, OSError):
+            pass
+        bad1.sendall(b"\xff\xff\xff\x00garbage")
+        time.sleep(0.2)
+        bad1.close()
+        bad2 = socket.create_connection(("127.0.0.1", mysql_garbage_port), timeout=5)
+        bad2.sendall(b"\x16\x03\x01\x00\x05hello")
+        time.sleep(0.2)
+        bad2.close()
+        # Direct TLS without SSLRequest is rejected explicitly.
+        check(wait_until(lambda: any(
+            "tls before" in str(item.get("error", "")).lower() or
+            "invalid mysql" in str(item.get("error", "")).lower()
+            for item in call(
+                "GET", f"/api/transport/listeners/{mysql_garbage_listener}/sessions"
+            )[1].get("sessions", []))),
+            "garbage mysql clients did not record a session error")
+        _, garbage_state = call(
+            "GET", f"/api/transport/listeners/{mysql_garbage_listener}")
+        check(garbage_state.get("listener", {}).get("state") == "listening",
+              f"mysql-tls listener left listening after garbage: "
+              f"{garbage_state.get('listener')}")
+        good_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_garbage_port), timeout=5),
+            use_tls=True)
+        mysql_send_query(good_sock, "SELECT 1")
+        good_rs = mysql_read_response(good_sock)
+        check(good_rs.get("kind") == "result" and good_rs.get("rows") == [["1"]],
+              f"mysql-tls listener did not recover after garbage: {good_rs}")
+        good_sock.close()
+    except Exception as error:
+        check(False, f"mysql-tls garbage client test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_garbage_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls garbage listener delete failed: {deleted}")
+
+mysql_no_tls_upstream = MockMysqlServer(tls_support=False)
+mysql_tls_fail_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-upstream-fail",
+    "host": "127.0.0.1", "port": mysql_tls_fail_port,
+    "forwardHost": "127.0.0.1", "forwardPort": mysql_no_tls_upstream.port,
+    "intercept": "mysql-tls", "sniff": True, "start": True,
+})
+mysql_tls_fail_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_tls_fail_listener),
+      f"mysql-tls upstream failure listener create failed: {created}")
+if mysql_tls_fail_listener:
+    check(wait_listener(mysql_tls_fail_listener),
+          "mysql-tls upstream failure listener did not start")
+    try:
+        fail_sock = socket.create_connection(
+            ("127.0.0.1", mysql_tls_fail_port), timeout=5)
+        try:
+            mysql_login(fail_sock, use_tls=True)
+        except (OSError, EOFError, ssl.SSLError, RuntimeError):
+            pass
+        try:
+            fail_sock.close()
+        except OSError:
+            pass
+    except OSError:
+        pass
+    check(wait_until(lambda: any(
+        item.get("state") == "error" and
+        "tls" in str(item.get("error", "")).lower()
+        for item in call(
+            "GET", f"/api/transport/listeners/{mysql_tls_fail_listener}/sessions"
+        )[1].get("sessions", []))),
+        "upstream TLS failure did not record a mysql tls error")
+    _, mysql_fail_state = call(
+        "GET", f"/api/transport/listeners/{mysql_tls_fail_listener}")
+    check(mysql_fail_state.get("listener", {}).get("state") == "listening",
+          f"mysql-tls listener left listening after upstream TLS failure: "
+          f"{mysql_fail_state.get('listener')}")
+    status, deleted = call(
+        "DELETE", f"/api/transport/listeners/{mysql_tls_fail_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls upstream failure listener delete failed: {deleted}")
+mysql_no_tls_upstream.close()
+mysql_tls_upstream.close()
+
+forward_server.shutdown()
+forward_server.server_close()
+alt_server.shutdown()
+alt_server.server_close()
 
 def recv_exact(sock, size):
     data = b""

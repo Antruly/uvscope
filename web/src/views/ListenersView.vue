@@ -1,31 +1,28 @@
 <script setup lang="ts">
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, reactive, ref } from 'vue'
+import { useRouter } from 'vue-router'
 import Icon from '../components/Icon.vue'
-import { del, errorMessage, get, post } from '../api'
+import ListenerOptionsFields from '../components/ListenerOptionsFields.vue'
+import ListenerTrafficPanel from '../components/ListenerTrafficPanel.vue'
+import ListenerCapturePanel from '../components/ListenerCapturePanel.vue'
+import { del, errorMessage, get, patch, post } from '../api'
+import { formatBytes } from '../lib/binary'
+import {
+  CACHE_LIMIT_MAX_BYTES,
+  CACHE_LIMIT_MIN_BYTES,
+  cacheLimitToBytes,
+  defaultListenerForm,
+  formFromListener,
+  isForwardingListener,
+  type ListenerFormState,
+  type ListenerInfo,
+  type ManagedCertificate,
+  type TrafficEvent,
+} from '../lib/listeners'
 import { useI18nStore } from '../stores/i18n'
 import { useUiStore } from '../stores/ui'
 
 defineOptions({ name: 'ListenersView' })
-
-interface ListenerInfo {
-  id: string
-  transport: 'tcp' | 'udp'
-  name?: string
-  host: string
-  port: number
-  autoStart?: boolean
-  isolated?: boolean
-  pid?: number
-  state: 'stopped' | 'starting' | 'listening' | 'stopping' | 'error'
-  error?: string
-  startedAt?: string
-  stoppedAt?: string
-  sessionCount?: number
-  activeSessions?: number
-  datagrams?: number
-  lastPeer?: string
-  nextSeq?: number
-}
 
 interface ListenerEvent {
   seq: number
@@ -38,6 +35,9 @@ interface ListenerEvent {
   partial?: boolean
   fin?: boolean
   reason?: string
+  sni?: string
+  alpn?: string | string[]
+  version?: string
 }
 
 interface AcceptedSession {
@@ -55,17 +55,12 @@ interface AcceptedSession {
 
 interface SessionEvent extends ListenerEvent {}
 
+const router = useRouter()
 const i18n = useI18nStore()
 const t = i18n.t
 const ui = useUiStore()
 
-const transport = ref<'tcp' | 'udp'>('tcp')
-const name = ref('')
-const host = ref('127.0.0.1')
-const port = ref(9000)
-const autoStart = ref(false)
-const isolated = ref(false)
-const startNow = ref(true)
+const createForm = reactive<ListenerFormState>(defaultListenerForm())
 const creating = ref(false)
 
 const listeners = ref<ListenerInfo[]>([])
@@ -76,6 +71,17 @@ const sessions = ref<AcceptedSession[]>([])
 const selectedSessionId = ref('')
 const sessionEvents = ref<SessionEvent[]>([])
 const sessionSeq = ref(0)
+const trafficEvents = ref<TrafficEvent[]>([])
+const trafficSeq = ref(0)
+const clearingTraffic = ref(false)
+
+const certificates = ref<ManagedCertificate[]>([])
+const certLoading = ref(false)
+const certError = ref('')
+
+const editOpen = ref(false)
+const editForm = ref<ListenerFormState>(defaultListenerForm())
+const savingEdit = ref(false)
 
 const payload = ref('')
 const encoding = ref<'text' | 'hex'>('text')
@@ -88,11 +94,20 @@ const sessionLog = ref<HTMLElement | null>(null)
 let timer: number | undefined
 let inFlight = false
 let again = false
+let trafficEpoch = 0
 
 const selected = computed(() => listeners.value.find((item) => item.id === selectedId.value) || null)
 const selectedSession = computed(
   () => sessions.value.find((item) => item.id === selectedSessionId.value) || null,
 )
+const selectedForwarding = computed(() => isForwardingListener(selected.value))
+const selectedCachePercent = computed(() => {
+  const listener = selected.value
+  if (!listener) return 0
+  const limit = listener.cacheLimitBytes ?? 0
+  if (limit <= 0) return 0
+  return Math.max(0, Math.min(100, ((listener.captureBytes ?? 0) / limit) * 100))
+})
 
 function stateLabel(state: string) {
   return t(`listeners.state.${state}`)
@@ -110,9 +125,24 @@ function sessionStateLabel(state: string) {
   return t(`listeners.sessionState.${state}`)
 }
 
+function interceptLabel(value?: string) {
+  if (value === 'https') return t('listeners.intercept.https')
+  if (value === 'mysql-tls') return t('listeners.intercept.mysqlTls')
+  return t('listeners.intercept.none')
+}
+
 function payloadText(value?: ListenerEvent['payload']) {
   if (!value) return ''
   return value.encoding === 'base64' ? value.hex || value.base64 || '' : value.text || ''
+}
+
+function tlsDetail(event: ListenerEvent) {
+  const parts: string[] = []
+  if (event.version) parts.push(event.version)
+  if (event.alpn) parts.push(Array.isArray(event.alpn) ? event.alpn.join(', ') : String(event.alpn))
+  if (event.sni) parts.push(`SNI ${event.sni}`)
+  if (event.sessionId) parts.push(event.sessionId)
+  return parts.join(' · ')
 }
 
 function eventText(event: ListenerEvent) {
@@ -121,6 +151,7 @@ function eventText(event: ListenerEvent) {
   if (event.type === 'sent') return event.payload ? `${event.peer || ''} ${payloadText(event.payload)}` : event.peer || ''
   if (event.type === 'accepted') return event.sessionId ? `${event.sessionId} ${event.peer || ''}` : event.peer || ''
   if (event.type === 'session-closed') return event.sessionId || ''
+  if (event.type === 'tls-hello' || event.type === 'tls-ready') return tlsDetail(event)
   return ''
 }
 
@@ -130,14 +161,8 @@ function sessionEventText(event: SessionEvent) {
     return event.fin ? t('transport.session.finClean') : t('transport.session.finReset')
   }
   if (event.type === 'closed') return event.reason || ''
+  if (event.type === 'tls-ready' || event.type === 'tls-hello') return tlsDetail(event)
   return payloadText(event.payload)
-}
-
-function formatBytes(bytes = 0) {
-  if (!bytes) return '0 B'
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(2)} MB`
 }
 
 function formatTime(value?: string) {
@@ -152,6 +177,89 @@ function scrollLogs() {
   })
 }
 
+function openTls() {
+  void router.push('/tls')
+}
+
+async function loadCertificates() {
+  certLoading.value = true
+  certError.value = ''
+  try {
+    const response = await get<{ ok: boolean; certificates?: ManagedCertificate[]; error?: string }>(
+      '/api/tls/certificates',
+    )
+    if (!response.ok) {
+      certError.value = response.error || t('listeners.cert.loadFailed')
+      return
+    }
+    certificates.value = response.certificates ?? []
+  } catch (err) {
+    certError.value = errorMessage(err)
+  } finally {
+    certLoading.value = false
+  }
+}
+
+function validateCommons(form: ListenerFormState, mode: 'create' | 'edit'): boolean {
+  if (mode === 'create') {
+    const port = Number(form.port)
+    if (!form.host.trim() || !Number.isFinite(port) || port < 1 || port > 65535) {
+      ui.notify('warning', t('listeners.notify.hostRequired'))
+      return false
+    }
+  }
+  const forwardHost = form.forwardHost.trim()
+  const forwardPort = Number(form.forwardPort) || 0
+  if (forwardHost) {
+    if (forwardPort < 1 || forwardPort > 65535) {
+      ui.notify('warning', t('listeners.notify.forwardPortInvalid'))
+      return false
+    }
+  } else if (forwardPort !== 0) {
+    ui.notify('warning', t('listeners.notify.forwardRequired'))
+    return false
+  }
+  if (form.intercept) {
+    if (form.transport !== 'tcp') {
+      ui.notify('warning', t('listeners.intercept.udpHint'))
+      return false
+    }
+    if (!forwardHost || forwardPort <= 0) {
+      ui.notify('warning', t('listeners.notify.interceptTargetRequired'))
+      return false
+    }
+  }
+  const cacheBytes = cacheLimitToBytes(Number(form.cacheLimitValue), form.cacheLimitUnit)
+  if (!Number.isFinite(cacheBytes) || cacheBytes < CACHE_LIMIT_MIN_BYTES || cacheBytes > CACHE_LIMIT_MAX_BYTES) {
+    ui.notify('warning', t('listeners.notify.cacheLimitInvalid'))
+    return false
+  }
+  if (form.intercept) {
+    if (form.certSource === 'managed' && !form.certId.trim()) {
+      ui.notify('warning', t('listeners.notify.certRequired'))
+      return false
+    }
+    if (form.certSource === 'pem' && (!form.certPem.trim() || !form.keyPem.trim())) {
+      ui.notify('warning', t('listeners.notify.certPemRequired'))
+      return false
+    }
+  }
+  return true
+}
+
+function addCertPayload(body: Record<string, unknown>, form: ListenerFormState) {
+  if (form.certSource === 'managed') {
+    body.certId = form.certId.trim()
+  } else if (form.certSource === 'ephemeral') {
+    body.certId = ''
+    body.certPem = ''
+    body.keyPem = ''
+  } else if (form.certSource === 'pem') {
+    body.certPem = form.certPem
+    body.keyPem = form.keyPem
+  }
+}
+
 async function loadListeners() {
   try {
     const response = await get<{ ok: boolean; listeners: ListenerInfo[] }>('/api/transport/listeners')
@@ -159,6 +267,11 @@ async function loadListeners() {
     listeners.value = response.listeners
     if (selectedId.value && !listeners.value.some((item) => item.id === selectedId.value)) {
       selectedId.value = ''
+      editOpen.value = false
+      savingEdit.value = false
+      trafficEvents.value = []
+      trafficSeq.value = 0
+      trafficEpoch += 1
     }
   } catch {
     // Polling is best-effort.
@@ -166,23 +279,29 @@ async function loadListeners() {
 }
 
 async function createListener() {
-  if (!host.value.trim() || !port.value) {
-    ui.notify('warning', t('listeners.notify.hostRequired'))
-    return
-  }
+  if (!validateCommons(createForm, 'create')) return
   creating.value = true
   try {
+    const forwardHost = createForm.forwardHost.trim()
+    const intercept = createForm.transport === 'tcp' ? createForm.intercept : ''
+    const body: Record<string, unknown> = {
+      transport: createForm.transport,
+      name: createForm.name.trim(),
+      host: createForm.host.trim(),
+      port: Number(createForm.port),
+      autoStart: createForm.autoStart,
+      start: createForm.startNow,
+      isolated: createForm.isolated,
+      forwardHost,
+      forwardPort: forwardHost ? Number(createForm.forwardPort) : 0,
+      sniff: createForm.sniff,
+      intercept,
+      cacheLimitBytes: cacheLimitToBytes(Number(createForm.cacheLimitValue), createForm.cacheLimitUnit),
+    }
+    if (intercept) addCertPayload(body, createForm)
     const response = await post<{ ok: boolean; listener?: string; error?: string }>(
       '/api/transport/listeners',
-      {
-        transport: transport.value,
-        name: name.value.trim(),
-        host: host.value.trim(),
-        port: port.value,
-        autoStart: autoStart.value,
-        start: startNow.value,
-        isolated: isolated.value,
-      },
+      body,
     )
     if (!response.ok || !response.listener) {
       ui.notify('error', t('listeners.notify.createFailed'), response.error)
@@ -190,11 +309,61 @@ async function createListener() {
     }
     selectListener(response.listener)
     await refreshAll(true)
-    ui.notify('success', t('listeners.notify.created'), `${host.value}:${port.value}`)
+    ui.notify('success', t('listeners.notify.created'), `${createForm.host.trim()}:${createForm.port}`)
   } catch (err) {
     ui.toastError(err, t('listeners.notify.createFailed'))
   } finally {
     creating.value = false
+  }
+}
+
+function openEdit() {
+  if (!selected.value) return
+  editForm.value = formFromListener(selected.value)
+  editOpen.value = true
+  void loadCertificates()
+}
+
+function closeEdit() {
+  editOpen.value = false
+  savingEdit.value = false
+}
+
+async function updateListener() {
+  const listener = selected.value
+  if (!listener) return
+  if (!validateCommons(editForm.value, 'edit')) return
+  savingEdit.value = true
+  try {
+    const form = editForm.value
+    const forwardHost = form.forwardHost.trim()
+    const intercept = form.transport === 'tcp' ? form.intercept : ''
+    const body: Record<string, unknown> = {
+      name: form.name.trim(),
+      forwardHost,
+      forwardPort: forwardHost ? Number(form.forwardPort) : 0,
+      sniff: form.sniff,
+      intercept,
+      cacheLimitBytes: cacheLimitToBytes(Number(form.cacheLimitValue), form.cacheLimitUnit),
+      autoStart: form.autoStart,
+      isolated: form.isolated,
+    }
+    if (intercept) addCertPayload(body, form)
+    const response = await patch<{ ok: boolean; listener?: string; error?: string }>(
+      `/api/transport/listeners/${listener.id}`,
+      body,
+    )
+    if (!response.ok) {
+      ui.notify('error', t('listeners.notify.updateFailed'), response.error)
+      return
+    }
+    editOpen.value = false
+    await refreshAll(true)
+    ui.notify('success', t('listeners.notify.updated'), `${listener.host}:${listener.port}`)
+  } catch (err) {
+    ui.toastError(err, t('listeners.notify.updateFailed'))
+  } finally {
+    savingEdit.value = false
   }
 }
 
@@ -232,7 +401,14 @@ async function deleteListener(listener: ListenerInfo) {
       ui.notify('error', t('listeners.notify.deleteFailed'), response.error)
       return
     }
-    if (selectedId.value === listener.id) selectedId.value = ''
+    if (selectedId.value === listener.id) {
+      selectedId.value = ''
+      editOpen.value = false
+      savingEdit.value = false
+      trafficEvents.value = []
+      trafficSeq.value = 0
+      trafficEpoch += 1
+    }
     await refreshAll(true)
     ui.notify('success', t('listeners.notify.deleted'))
   } catch (err) {
@@ -248,6 +424,11 @@ function selectListener(id: string) {
   selectedSessionId.value = ''
   sessionEvents.value = []
   sessionSeq.value = 0
+  trafficEvents.value = []
+  trafficSeq.value = 0
+  trafficEpoch += 1
+  editOpen.value = false
+  savingEdit.value = false
   void refreshAll(true)
 }
 
@@ -269,6 +450,7 @@ async function loadSessions(listener: ListenerInfo) {
       `/api/transport/listeners/${listener.id}/sessions`,
     )
     if (!response.ok) return
+    if (selectedId.value !== listener.id) return
     sessions.value = response.sessions
     if (selectedSessionId.value &&
         !sessions.value.some((item) => item.id === selectedSessionId.value)) {
@@ -290,7 +472,7 @@ async function pollListenerEvents(listener: ListenerInfo) {
       nextSeq: number
     }>(`/api/transport/listeners/${listener.id}/events?after=${listenerSeq.value}&limit=200`)
     if (!response.ok) return
-    if (response.events?.length) {
+    if (selectedId.value === listener.id && response.events?.length) {
       listenerEvents.value.push(...response.events)
       if (listenerEvents.value.length > 1000) {
         listenerEvents.value = listenerEvents.value.slice(-1000)
@@ -313,6 +495,64 @@ async function pollListenerEvents(listener: ListenerInfo) {
   }
 }
 
+async function pollTraffic(listener: ListenerInfo) {
+  if (clearingTraffic.value) return
+  const epoch = trafficEpoch
+  try {
+    const response = await get<{
+      ok: boolean
+      events?: TrafficEvent[]
+      firstSeq?: number
+      nextSeq?: number
+    }>(`/api/transport/listeners/${listener.id}/traffic?after=${trafficSeq.value}&limit=200`)
+    if (!response.ok || epoch !== trafficEpoch || selectedId.value !== listener.id) return
+    if ((response.nextSeq ?? 0) < trafficSeq.value) {
+      trafficEvents.value = []
+      trafficSeq.value = 0
+    }
+    const incoming = response.events ?? []
+    if (incoming.length) {
+      trafficEvents.value.push(...incoming)
+      if (trafficEvents.value.length > 2000) {
+        trafficEvents.value = trafficEvents.value.slice(-2000)
+      }
+      const last = incoming[incoming.length - 1]
+      if (last && last.seq > trafficSeq.value) trafficSeq.value = last.seq
+    }
+  } catch {
+    // Polling is best-effort.
+  }
+}
+
+async function clearTraffic() {
+  const listener = selected.value
+  if (!listener) return
+  const lastLocal = trafficEvents.value.length
+    ? trafficEvents.value[trafficEvents.value.length - 1].seq
+    : 0
+  const resumeSeq = Math.max(trafficSeq.value, lastLocal, listener.trafficNextSeq ?? 0)
+  trafficEpoch += 1
+  trafficEvents.value = []
+  trafficSeq.value = 0
+  clearingTraffic.value = true
+  try {
+    const response = await del<{ ok: boolean; error?: string }>(
+      `/api/transport/listeners/${listener.id}/traffic`,
+    )
+    if (!response.ok) {
+      trafficSeq.value = resumeSeq
+      ui.notify('error', t('listeners.notify.clearTrafficFailed'), response.error)
+    } else {
+      ui.notify('success', t('listeners.traffic.cleared'))
+    }
+  } catch (err) {
+    trafficSeq.value = resumeSeq
+    ui.toastError(err, t('listeners.notify.clearTrafficFailed'))
+  } finally {
+    clearingTraffic.value = false
+  }
+}
+
 async function pollSessionEvents(listener: ListenerInfo, sessionId: string) {
   try {
     const response = await get<{
@@ -324,7 +564,7 @@ async function pollSessionEvents(listener: ListenerInfo, sessionId: string) {
       `/api/transport/listeners/${listener.id}/sessions/${sessionId}/events?after=${sessionSeq.value}&limit=200`,
     )
     if (!response.ok) return
-    if (response.events?.length) {
+    if (selectedId.value === listener.id && selectedSessionId.value === sessionId && response.events?.length) {
       sessionEvents.value.push(...response.events)
       if (sessionEvents.value.length > 1000) {
         sessionEvents.value = sessionEvents.value.slice(-1000)
@@ -350,6 +590,7 @@ async function refreshAll(force = false) {
     const listener = selected.value
     if (!listener) return
     await pollListenerEvents(listener)
+    await pollTraffic(listener)
     if (listener.transport === 'tcp') {
       await loadSessions(listener)
       if (selectedSessionId.value) {
@@ -368,6 +609,10 @@ async function refreshAll(force = false) {
 async function send() {
   const listener = selected.value
   if (!listener || !payload.value) return
+  if (selectedForwarding.value) {
+    ui.notify('warning', t('listeners.send.forwardDisabled'))
+    return
+  }
   if (listener.transport === 'tcp' && !selectedSession.value) {
     ui.notify('warning', t('listeners.notify.peerRequired'))
     return
@@ -435,10 +680,12 @@ function stopPolling() {
 }
 
 onMounted(() => {
+  void loadCertificates()
   void refreshAll(true)
   startPolling()
 })
 onActivated(() => {
+  void loadCertificates()
   void refreshAll(true)
   startPolling()
 })
@@ -464,28 +711,36 @@ onBeforeUnmount(stopPolling)
       <div class="form-grid">
         <label class="field">
           <span>{{ t('listeners.create.transport') }}</span>
-          <select v-model="transport" class="select">
+          <select v-model="createForm.transport" class="select">
             <option value="tcp">TCP</option>
             <option value="udp">UDP</option>
           </select>
         </label>
         <label class="field field--grow">
           <span>{{ t('listeners.create.name') }}</span>
-          <input v-model="name" :placeholder="t('listeners.create.namePlaceholder')" spellcheck="false" />
+          <input v-model="createForm.name" :placeholder="t('listeners.create.namePlaceholder')" spellcheck="false" />
         </label>
         <label class="field field--grow">
           <span>{{ t('listeners.create.host') }}</span>
-          <input v-model="host" class="mono" spellcheck="false" />
+          <input v-model="createForm.host" class="mono" spellcheck="false" />
         </label>
         <label class="field field--port">
           <span>{{ t('listeners.create.port') }}</span>
-          <input v-model.number="port" type="number" min="1" max="65535" class="mono" />
+          <input v-model.number="createForm.port" type="number" min="1" max="65535" class="mono" />
         </label>
       </div>
+      <ListenerOptionsFields
+        :form="createForm"
+        mode="create"
+        :certificates="certificates"
+        :cert-loading="certLoading"
+        :cert-error="certError"
+        @open-tls="openTls"
+      />
       <div class="form-actions listener-create__actions">
-        <label class="listener-check"><input v-model="autoStart" type="checkbox" />{{ t('listeners.create.autoStart') }}</label>
-        <label class="listener-check"><input v-model="startNow" type="checkbox" />{{ t('listeners.create.startNow') }}</label>
-        <label class="listener-check"><input v-model="isolated" type="checkbox" />{{ t('listeners.create.isolated') }}</label>
+        <label class="listener-check"><input v-model="createForm.autoStart" type="checkbox" />{{ t('listeners.create.autoStart') }}</label>
+        <label class="listener-check"><input v-model="createForm.startNow" type="checkbox" />{{ t('listeners.create.startNow') }}</label>
+        <label class="listener-check"><input v-model="createForm.isolated" type="checkbox" />{{ t('listeners.create.isolated') }}</label>
         <button class="button button--primary" :disabled="creating" @click="createListener">
           <span v-if="creating" class="spinner" />
           <Icon v-else name="plus" :size="15" />
@@ -513,7 +768,10 @@ onBeforeUnmount(stopPolling)
             <span class="session-card__dot" :class="`session-card__dot--${listener.state === 'listening' ? 'connected' : listener.state}`" />
             <span class="listener-card__body">
               <strong class="mono">{{ listener.host }}:{{ listener.port }}</strong>
-              <small>{{ listener.transport.toUpperCase() }} · {{ stateLabel(listener.state) }}<template v-if="listener.name"> · {{ listener.name }}</template></small>
+              <small>
+                {{ listener.transport.toUpperCase() }} · {{ stateLabel(listener.state) }}<template v-if="listener.name"> · {{ listener.name }}</template>
+                <template v-if="isForwardingListener(listener)"> · → {{ listener.forwardHost }}:{{ listener.forwardPort }}</template>
+              </small>
             </span>
             <span class="chip mono">{{ listener.transport }}</span>
           </button>
@@ -531,6 +789,10 @@ onBeforeUnmount(stopPolling)
             <h3>{{ selected ? `${selected.host}:${selected.port}` : t('listeners.list.select') }}</h3>
           </div>
           <div v-if="selected" class="listener-actions">
+            <button class="button button--sm" @click="editOpen ? closeEdit() : openEdit()">
+              <Icon name="edit" :size="13" />
+              {{ editOpen ? t('listeners.edit.cancel') : t('listeners.edit.action') }}
+            </button>
             <button
               v-if="selected.state !== 'listening'"
               class="button button--sm"
@@ -553,6 +815,49 @@ onBeforeUnmount(stopPolling)
         </div>
 
         <template v-else>
+          <form v-if="editOpen" class="listener-edit" @submit.prevent="updateListener">
+            <div class="listener-edit__head">
+              <div>
+                <span class="eyebrow">{{ t('listeners.edit.eyebrow') }}</span>
+                <h4>{{ t('listeners.edit.title') }}</h4>
+              </div>
+              <span class="chip mono">{{ selected.transport.toUpperCase() }} · {{ selected.host }}:{{ selected.port }}</span>
+            </div>
+            <div class="form-grid">
+              <label class="field field--grow">
+                <span>{{ t('listeners.create.name') }}</span>
+                <input v-model="editForm.name" :placeholder="t('listeners.create.namePlaceholder')" spellcheck="false" />
+              </label>
+              <div class="listener-edit__checks">
+                <label class="listener-check"><input v-model="editForm.autoStart" type="checkbox" />{{ t('listeners.create.autoStart') }}</label>
+                <label class="listener-check"><input v-model="editForm.isolated" type="checkbox" />{{ t('listeners.create.isolated') }}</label>
+              </div>
+            </div>
+            <p class="muted listener-options__hint">{{ t('listeners.edit.readonly') }}</p>
+            <ListenerOptionsFields
+              :form="editForm"
+              mode="edit"
+              :certificates="certificates"
+              :cert-loading="certLoading"
+              :cert-error="certError"
+              :has-cert-key="selected.hasCertKey ?? false"
+              :capture-bytes="selected.captureBytes ?? 0"
+              :limit-bytes="selected.cacheLimitBytes"
+              @open-tls="openTls"
+            />
+            <div class="form-actions listener-edit__actions">
+              <span class="muted">{{ t('listeners.edit.hint') }}</span>
+              <div class="listener-edit__buttons">
+                <button type="button" class="button button--sm" @click="closeEdit">{{ t('listeners.edit.cancel') }}</button>
+                <button type="submit" class="button button--primary button--sm" :disabled="savingEdit">
+                  <span v-if="savingEdit" class="spinner spinner--sm" />
+                  <Icon v-else name="check" :size="14" />
+                  {{ savingEdit ? t('listeners.edit.saving') : t('listeners.edit.save') }}
+                </button>
+              </div>
+            </div>
+          </form>
+
           <div class="listener-facts">
             <div><span>{{ t('listeners.facts.sessions') }}</span><strong>{{ selected.sessionCount ?? 0 }}</strong></div>
             <div><span>{{ t('listeners.facts.active') }}</span><strong>{{ selected.activeSessions ?? 0 }}</strong></div>
@@ -561,6 +866,32 @@ onBeforeUnmount(stopPolling)
             <div><span>{{ t('listeners.facts.lastPeer') }}</span><strong class="mono">{{ selected.lastPeer || '—' }}</strong></div>
             <div><span>{{ t('listeners.facts.startedAt') }}</span><strong class="mono">{{ formatTime(selected.startedAt) }}</strong></div>
           </div>
+
+          <div class="listener-config-strip">
+            <div>
+              <span>{{ t('listeners.facts.forward') }}</span>
+              <strong class="mono">
+                {{ selectedForwarding ? `${selected.forwardHost}:${selected.forwardPort}` : t('listeners.forward.none') }}
+              </strong>
+            </div>
+            <div><span>{{ t('listeners.facts.sniff') }}</span><strong>{{ selected.sniff ? t('listeners.facts.yes') : t('listeners.facts.no') }}</strong></div>
+            <div><span>{{ t('listeners.facts.intercept') }}</span><strong>{{ interceptLabel(selected.intercept) }}</strong></div>
+            <div>
+              <span>{{ t('listeners.facts.certificate') }}</span>
+              <strong>{{ selected.hasCertKey ? t('listeners.cert.hasCertKey') : t('listeners.cert.noCertKey') }}</strong>
+            </div>
+            <div><span>{{ t('listeners.facts.received') }}</span><strong class="mono">{{ formatBytes(selected.receivedBytes ?? 0) }}</strong></div>
+            <div><span>{{ t('listeners.facts.sent') }}</span><strong class="mono">{{ formatBytes(selected.sentBytes ?? 0) }}</strong></div>
+            <div class="listener-config-strip__wide">
+              <span>{{ t('listeners.facts.captureCache') }}</span>
+              <strong class="mono">
+                {{ formatBytes(selected.captureBytes ?? 0) }} / {{ formatBytes(selected.cacheLimitBytes ?? 0) }}
+                · {{ selected.captureCount ?? 0 }}
+              </strong>
+              <div class="listener-cache-bar"><span :style="{ width: `${selectedCachePercent}%` }" /></div>
+            </div>
+          </div>
+
           <div v-if="selected.error" class="inline-alert inline-alert--danger"><Icon name="alert" :size="16" />{{ selected.error }}</div>
 
           <div ref="eventLog" class="session-events listener-events">
@@ -604,7 +935,13 @@ onBeforeUnmount(stopPolling)
                   <span class="session-event__time mono">{{ formatTime(event.at) }}</span>
                 </div>
               </div>
-              <div class="session-send listener-send">
+              <div v-if="selectedForwarding" class="session-send listener-send listener-send--disabled">
+                <span class="muted">{{ t('listeners.send.forwardDisabled') }}</span>
+                <button class="icon-button icon-button--sm icon-button--danger" :title="t('listeners.action.closeSession')" @click="closeSession(selectedSession)">
+                  <Icon name="close" :size="14" />
+                </button>
+              </div>
+              <div v-else class="session-send listener-send">
                 <div class="session-send__row">
                   <select v-model="encoding" class="select">
                     <option value="text">{{ t('listeners.send.text') }}</option>
@@ -631,6 +968,9 @@ onBeforeUnmount(stopPolling)
             </template>
           </template>
 
+          <div v-else-if="selectedForwarding" class="session-send listener-send listener-send--disabled">
+            <span class="muted">{{ t('listeners.send.forwardDisabled') }}</span>
+          </div>
           <div v-else class="session-send listener-send">
             <div class="session-send__row">
               <input v-model="peerHost" class="mono listener-peer-host" :placeholder="t('listeners.send.peerHost')" spellcheck="false" />
@@ -657,5 +997,23 @@ onBeforeUnmount(stopPolling)
         </template>
       </section>
     </div>
+
+    <template v-if="selected">
+      <ListenerTrafficPanel
+        :forwarding="selectedForwarding"
+        :events="trafficEvents"
+        :received-bytes="selected.receivedBytes ?? 0"
+        :sent-bytes="selected.sentBytes ?? 0"
+        :clearing="clearingTraffic"
+        @clear="clearTraffic"
+      />
+      <ListenerCapturePanel
+        :key="selected.id"
+        :listener-id="selected.id"
+        :forwarding="selectedForwarding"
+        :sniff="Boolean(selected.sniff)"
+        :cache-limit-bytes="selected.cacheLimitBytes"
+      />
+    </template>
   </div>
 </template>

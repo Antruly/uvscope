@@ -28,12 +28,17 @@
 #include <web/uvcpp_ws_connection.h>
 #include <webapp/uvcpp_web_static.h>
 
+#include "capture_store.h"
 #include "certificate.h"
 #include "crypto.h"
 #include "firewall.h"
 #include "http_probe.h"
 #include "ipc.h"
+#include "listener_child.h"
+#include "mitm_certs.h"
+#include "mysql_protocol.h"
 #include "net_probe.h"
+#include "protocol_sniff.h"
 #include "proxy_child.h"
 #include "secret_store.h"
 #include "tls_probe.h"
@@ -102,6 +107,35 @@ int int_field(const nlohmann::json& body, const char* key, int fallback) {
 bool bool_field(const nlohmann::json& body, const char* key, bool fallback) {
   if (!body.contains(key) || !body[key].is_boolean()) return fallback;
   return body[key].get<bool>();
+}
+
+void parse_listener_fields(const nlohmann::json& body, ListenerConfig* config) {
+  config->name = string_field(body, "name");
+  config->host = string_field(body, "host", "127.0.0.1");
+  config->port = int_field(body, "port", 0);
+  config->auto_start = bool_field(body, "autoStart", false);
+  config->isolated = bool_field(body, "isolated", false);
+  config->forward_host = string_field(body, "forwardHost");
+  config->forward_port = int_field(body, "forwardPort", 0);
+  config->sniff = bool_field(body, "sniff", false);
+  config->intercept = string_field(body, "intercept");
+  config->cert_id = string_field(body, "certId");
+  config->cert_pem = string_field(body, "certPem");
+  config->key_pem = string_field(body, "keyPem");
+  config->has_custom_cert = !config->cert_pem.empty() || !config->key_pem.empty();
+  config->cache_limit_bytes =
+      body.contains("cacheLimitBytes")
+          ? int_field(body, "cacheLimitBytes", 4 * 1024 * 1024)
+          : 4 * 1024 * 1024;
+}
+
+bool supervisor_desired(Supervisor* supervisor, const std::string& id, bool fallback) {
+  if (supervisor == nullptr) return fallback;
+  const auto snapshot = supervisor->snapshot();
+  for (const auto& item : snapshot.value("services", nlohmann::json::array())) {
+    if (item.value("id", std::string()) == id) return item.value("desired", fallback);
+  }
+  return fallback;
 }
 
 bool safe_preview_base(const std::string& value) {
@@ -711,7 +745,7 @@ bool Application::initialize() {
   proxies_.reset(new ProxyManager(store_, options_.self_path));
   supervisor_.reset(new Supervisor(
       [this](std::function<void()> fn) { app_.post(std::move(fn)); }));
-  transport_.reset(new TransportManager(options_.self_path));
+  transport_.reset(new TransportManager(options_.self_path, options_.data_dir / "certs"));
   if (!transport_->available()) {
     std::fprintf(stderr, "uvscope: transport sessions unavailable: %s\n",
                  transport_->start_error().c_str());
@@ -1770,18 +1804,24 @@ void Application::register_debug_routes() {
     ListenerConfig config;
     config.id = make_id();
     config.transport = lower(string_field(*body, "transport", "tcp"));
-    config.name = string_field(*body, "name");
-    config.host = string_field(*body, "host", "127.0.0.1");
-    config.port = int_field(*body, "port", 0);
-    config.auto_start = bool_field(*body, "autoStart", false);
-    config.isolated = bool_field(*body, "isolated", false);
+    parse_listener_fields(*body, &config);
     config.created_at = now_iso8601();
     if ((config.transport != "tcp" && config.transport != "udp") ||
         config.host.empty() || config.port <= 0 || config.port > 65535) {
       send_error(resp, 400, "transport, host and port are required", "bad_request");
       return;
     }
+    normalize_listener_config(&config);
     std::string error;
+    if (!validate_listener_config(config, &error)) {
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!config.cert_id.empty() &&
+        (!certificates_ || !certificates_->exists(config.cert_id))) {
+      send_error(resp, 400, "certificate not found", "invalid_certificate");
+      return;
+    }
     if (!transport_->add_listener(config, &error)) {
       send_error(resp, 400, error, "listener_failed");
       return;
@@ -1804,6 +1844,124 @@ void Application::register_debug_routes() {
     send_json(resp, 200, {{"ok", true}, {"listener", config.id}});
   });
 
+  app_.patch("/api/transport/listeners/:id", [this](uvcpp::uvcpp_web_request& req,
+                                                    uvcpp::uvcpp_web_response& resp,
+                                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!transport_ || !transport_->available()) {
+      send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+      return;
+    }
+    const std::string* id = req.param("id");
+    if (!id) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto existing = store_.listener(*id);
+    if (!existing) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    ListenerConfig config = *existing;
+    if (body->contains("name")) config.name = string_field(*body, "name");
+    if (body->contains("forwardHost")) config.forward_host = string_field(*body, "forwardHost");
+    if (body->contains("forwardPort")) config.forward_port = int_field(*body, "forwardPort", 0);
+    if (body->contains("sniff")) config.sniff = bool_field(*body, "sniff", config.sniff);
+    if (body->contains("intercept")) config.intercept = string_field(*body, "intercept");
+    if (body->contains("cacheLimitBytes")) {
+      config.cache_limit_bytes = int_field(*body, "cacheLimitBytes", config.cache_limit_bytes);
+    }
+    if (body->contains("autoStart")) {
+      config.auto_start = bool_field(*body, "autoStart", config.auto_start);
+    }
+    if (body->contains("isolated")) {
+      config.isolated = bool_field(*body, "isolated", config.isolated);
+    }
+    const bool has_cert_fields =
+        body->contains("certId") || body->contains("certPem") || body->contains("keyPem");
+    if (has_cert_fields) {
+      const bool gives_pem = body->contains("certPem") || body->contains("keyPem");
+      if (gives_pem) {
+        if (!body->contains("certPem") || !body->contains("keyPem")) {
+          send_error(resp, 400, "certPem and keyPem must be provided together",
+                     "listener_failed");
+          return;
+        }
+        config.cert_pem = string_field(*body, "certPem");
+        config.key_pem = string_field(*body, "keyPem");
+        if (config.cert_pem.empty() && config.key_pem.empty()) {
+          config.has_custom_cert = false;
+        } else {
+          config.has_custom_cert = true;
+          if (!body->contains("certId")) config.cert_id.clear();
+        }
+      }
+      if (body->contains("certId")) {
+        config.cert_id = string_field(*body, "certId");
+        if (!config.cert_id.empty() && !gives_pem) {
+          config.cert_pem.clear();
+          config.key_pem.clear();
+          config.has_custom_cert = false;
+        }
+      }
+    }
+    normalize_listener_config(&config);
+    std::string error;
+    if (!validate_listener_config(config, &error)) {
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!config.cert_id.empty() &&
+        (!certificates_ || !certificates_->exists(config.cert_id))) {
+      send_error(resp, 400, "certificate not found", "invalid_certificate");
+      return;
+    }
+    const bool was_running = transport_->listener_running(*id);
+    const bool desired_old = supervisor_desired(supervisor_.get(), *id, was_running);
+    const bool should_run = was_running || desired_old;
+    if (supervisor_ && was_running) supervisor_->set_desired(*id, false);
+    if (was_running) {
+      if (!transport_->stop_listener(*id, &error)) {
+        if (supervisor_) supervise_listener(*existing, desired_old);
+        send_error(resp, 400, error, "listener_failed");
+        return;
+      }
+    }
+    if (!transport_->add_listener(config, &error)) {
+      if (was_running) {
+        transport_->add_listener(*existing, nullptr);
+        transport_->start_listener(*id, nullptr);
+      }
+      if (supervisor_) supervise_listener(*existing, desired_old);
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!store_.save_listener(config, &error)) {
+      transport_->add_listener(*existing, nullptr);
+      if (was_running) transport_->start_listener(*id, nullptr);
+      if (supervisor_) supervise_listener(*existing, desired_old);
+      send_error(resp, 500, error, "persist_failed");
+      return;
+    }
+    if (should_run) {
+      if (!transport_->start_listener(*id, &error)) {
+        // Roll back to the last working configuration when a running listener
+        // cannot be restarted with the requested fields.
+        transport_->stop_listener(*id, nullptr);
+        transport_->add_listener(*existing, nullptr);
+        store_.save_listener(*existing, nullptr);
+        if (was_running) transport_->start_listener(*id, nullptr);
+        if (supervisor_) supervise_listener(*existing, desired_old);
+        send_error(resp, 400, error, "listener_failed");
+        return;
+      }
+    }
+    if (supervisor_) supervise_listener(config, should_run);
+    send_json(resp, 200, {{"ok", true}, {"listener", *id}});
+  });
   app_.post("/api/transport/listeners/:id/start", [this](uvcpp::uvcpp_web_request& req,
                                                          uvcpp::uvcpp_web_response& resp,
                                                          uvcpp::uvcpp_web_next) {
@@ -1971,6 +2129,203 @@ void Application::register_debug_routes() {
                return;
              }
              send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.get("/api/transport/listeners/:id/traffic",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             if (!id) {
+               send_error(resp, 404, "listener not found", "not_found");
+               return;
+             }
+             std::uint64_t after = 0;
+             if (const std::string* value = req.query("after")) {
+               after = std::strtoull(value->c_str(), nullptr, 10);
+             }
+             int limit = 200;
+             if (const std::string* value = req.query("limit")) {
+               limit = std::atoi(value->c_str());
+             }
+             const auto result = transport_->listener_traffic(*id, after, limit);
+             if (!result.value("ok", false)) {
+               send_error(resp, 404,
+                          result.value("error", std::string("listener not found")),
+                          "not_found");
+               return;
+             }
+             send_json(resp, 200, result);
+           });
+
+  app_.del("/api/transport/listeners/:id/traffic",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             std::string error;
+             if (!id || !transport_->listener_clear_traffic(*id, &error)) {
+               const bool not_found = error == "listener not found";
+               send_error(resp, not_found ? 404 : 400,
+                          error.empty() ? "listener not found" : error,
+                          not_found ? "not_found" : "traffic_failed");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.get("/api/transport/listeners/:id/captures",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             if (!id) {
+               send_error(resp, 404, "listener not found", "not_found");
+               return;
+             }
+             std::string category;
+             if (const std::string* value = req.query("category")) {
+               category = lower(trim(*value));
+             }
+             if (!category.empty() && category != "https" && category != "mysql-tls" &&
+                 category != "plain-http" && category != "plain-mysql") {
+               send_error(resp, 400, "unknown capture category", "bad_request");
+               return;
+             }
+             std::string q;
+             if (const std::string* value = req.query("q")) q = *value;
+             int limit = 100;
+             if (const std::string* value = req.query("limit")) {
+               limit = std::atoi(value->c_str());
+             }
+             int offset = 0;
+             if (const std::string* value = req.query("offset")) {
+               offset = std::atoi(value->c_str());
+             }
+             const auto result =
+                 transport_->listener_captures(*id, category, q, limit, offset);
+             if (!result.value("ok", false)) {
+               send_error(resp, 404,
+                          result.value("error", std::string("listener not found")),
+                          "not_found");
+               return;
+             }
+             send_json(resp, 200, result);
+           });
+
+  app_.del("/api/transport/listeners/:id/captures",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             std::string error;
+             if (!id || !transport_->listener_clear_captures(*id, &error)) {
+               const bool not_found = error == "listener not found";
+               send_error(resp, not_found ? 404 : 400,
+                          error.empty() ? "listener not found" : error,
+                          not_found ? "not_found" : "captures_failed");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.get("/api/transport/listeners/:id/captures/:cid/export",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             const std::string* cid = req.param("cid");
+             if (!id || !cid) {
+               send_error(resp, 404, "capture not found", "not_found");
+               return;
+             }
+             std::string format = "json";
+             if (const std::string* value = req.query("format")) {
+               format = lower(trim(*value));
+               if (format.empty()) format = "json";
+             }
+             if (format != "json" && format != "text") {
+               send_error(resp, 400, "unsupported capture export format", "bad_request");
+               return;
+             }
+             const auto result =
+                 transport_->listener_capture_export(*id, *cid, format);
+             if (!result.value("ok", false)) {
+               const std::string error =
+                   result.value("error", std::string("capture not found"));
+               const std::string code = result.value("code", std::string());
+               const bool not_found =
+                   code == "not_found" || error == "listener not found" ||
+                   error == "capture not found";
+               send_error(resp, not_found ? 404 : 400, error,
+                          not_found ? "not_found" : "export_failed");
+               return;
+             }
+             const std::string filename =
+                 result.value("filename", std::string("uvscope-capture.json"));
+             resp.status(200)
+                 .set_header("cache-control", "no-store")
+                 .set_header("content-type",
+                             result.value("contentType",
+                                          std::string("application/json; charset=utf-8")))
+                 .set_header("content-disposition",
+                             "attachment; filename=\"" + filename + "\"")
+                 .body(result.value("body", std::string()));
+             resp.end();
+           });
+
+  app_.get("/api/transport/listeners/:id/captures/:cid",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             const std::string* cid = req.param("cid");
+             if (!id || !cid) {
+               send_error(resp, 404, "capture not found", "not_found");
+               return;
+             }
+             const auto result = transport_->listener_capture(*id, *cid);
+             if (!result.value("ok", false)) {
+               const std::string error =
+                   result.value("error", std::string("capture not found"));
+               const bool not_found =
+                   result.value("code", std::string()) == "not_found" ||
+                   error == "listener not found" || error == "capture not found";
+               send_error(resp, not_found ? 404 : 400, error,
+                          not_found ? "not_found" : "capture_failed");
+               return;
+             }
+             send_json(resp, 200, result);
            });
 
   app_.post("/api/tls/inspect", [this](uvcpp::uvcpp_web_request& req,
@@ -5233,9 +5588,777 @@ int Application::self_check() {
           "a rule with an unknown group is rejected");
   }
 
+  // Listener config JSON round-trip and validation of the new fields.
+  {
+    ListenerConfig cfg;
+    cfg.id = make_id();
+    cfg.transport = "tcp";
+    cfg.name = "roundtrip";
+    cfg.host = "127.0.0.1";
+    cfg.port = 19000;
+    cfg.forward_host = "127.0.0.1";
+    cfg.forward_port = 19001;
+    cfg.sniff = true;
+    cfg.cert_id = std::string(24, 'a');
+    cfg.has_custom_cert = false;
+    cfg.cache_limit_bytes = 65536;
+    const auto encoded = listener_config_to_json(cfg);
+    ListenerConfig decoded;
+    std::string cfg_error;
+    check(listener_config_from_json(encoded, &decoded, &cfg_error) &&
+              decoded.forward_host == "127.0.0.1" && decoded.forward_port == 19001 &&
+              decoded.sniff && decoded.cert_id == cfg.cert_id &&
+              decoded.cache_limit_bytes == 65536 && !decoded.intercept.empty() == false,
+          "listener config JSON round-trips the new forwarding fields");
+    ListenerConfig bad = cfg;
+    bad.cache_limit_bytes = 1024;
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects cacheLimitBytes below the 64 KiB floor");
+    bad = cfg;
+    bad.forward_port = bad.port;
+    bad.forward_host = bad.host;
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects a self-loop forward target");
+    bad = cfg;
+    bad.transport = "udp";
+    bad.intercept = "https";
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects UDP interception");
+    bad = cfg;
+    bad.cert_pem = "pem";
+    bad.key_pem = "key";
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects certId combined with custom PEM");
+    bad = cfg;
+    bad.cert_id.clear();
+    bad.intercept = "https";
+    bad.forward_host.clear();
+    bad.forward_port = 0;
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error) &&
+              cfg_error == "intercept requires an upstream forward target",
+          "listener config requires an upstream target for interception");
+    bad = cfg;
+    bad.cert_id.clear();
+    bad.intercept = "https";
+    cfg_error.clear();
+    check(validate_listener_config(bad, &cfg_error),
+          "listener config accepts https interception with an upstream target");
+    bad.intercept = "mysql-tls";
+    cfg_error.clear();
+    check(validate_listener_config(bad, &cfg_error),
+          "listener config accepts mysql-tls interception with an upstream target");
+  }
+
+  // MySQL protocol framing, handshake recognition and conversation parsing.
+  {
+    auto packet_bytes = [](std::uint8_t seq, const std::string& payload) {
+      std::string out;
+      const std::uint32_t len = static_cast<std::uint32_t>(payload.size());
+      out.push_back(static_cast<char>(len & 0xFF));
+      out.push_back(static_cast<char>((len >> 8) & 0xFF));
+      out.push_back(static_cast<char>((len >> 16) & 0xFF));
+      out.push_back(static_cast<char>(seq));
+      out += payload;
+      return out;
+    };
+    auto lenenc_str = [](const std::string& s) {
+      std::string out;
+      out.push_back(static_cast<char>(s.size()));
+      out += s;
+      return out;
+    };
+    auto handshake_response = [](std::uint32_t caps, std::size_t size) {
+      std::string out(size, '\0');
+      out[0] = static_cast<char>(caps & 0xFF);
+      out[1] = static_cast<char>((caps >> 8) & 0xFF);
+      out[2] = static_cast<char>((caps >> 16) & 0xFF);
+      out[3] = static_cast<char>((caps >> 24) & 0xFF);
+      return out;
+    };
+
+    // Framer: split reads, coalesced packets and oversize rejection.
+    {
+      MysqlFramer framer;
+      const std::string one = packet_bytes(0, "hello");
+      const std::string two = packet_bytes(1, "world!");
+      framer.feed(one.data(), 2);
+      check(framer.take_packets().empty(), "mysql framer waits for a full header");
+      framer.feed(one.data() + 2, one.size() - 2);
+      auto packets = framer.take_packets();
+      check(packets.size() == 1 && packets[0].seq == 0 &&
+                packets[0].payload == "hello",
+            "mysql framer handles a fragmented packet");
+      std::string combined = one + two;
+      framer.feed(combined.data(), combined.size());
+      packets = framer.take_packets();
+      check(packets.size() == 2 && packets[0].payload == "hello" &&
+                packets[1].seq == 1 && packets[1].payload == "world!",
+            "mysql framer splits coalesced packets");
+
+      MysqlFramer limited(16);
+      std::string oversized;
+      oversized.push_back(17);
+      oversized.push_back(0);
+      oversized.push_back(0);
+      oversized.push_back(0);
+      oversized.append(17, 'x');
+      limited.feed(oversized.data(), oversized.size());
+      check(limited.failed() && limited.take_packets().empty(),
+            "mysql framer rejects a packet above its payload limit");
+
+      std::string raw = one + std::string("\x16\x03\x01tlshello", 11);
+      MysqlPacket extracted;
+      std::string raw_packet;
+      const auto status = extract_mysql_packet(&raw, &extracted, &raw_packet);
+      check(status == MysqlExtractStatus::Packet && raw_packet == one &&
+                raw == std::string("\x16\x03\x01tlshello", 11) &&
+                extracted.seq == 0 && extracted.payload == "hello",
+            "mysql extract leaves trailing TLS bytes untouched");
+    }
+
+    // Greeting and SSLRequest recognition.
+    {
+      std::string greeting;
+      greeting.push_back(0x0a);
+      greeting += "8.0.36";
+      greeting.push_back('\0');
+      greeting.append("\x07\x00\x00\x00", 4);  // thread id 7
+      greeting.append("12345678", 8);
+      greeting.push_back('\0');
+      greeting.append("\x00\x0a", 2);  // flags low: PROTOCOL_41 | SSL
+      greeting.push_back(0x21);
+      greeting.append("\x02\x00", 2);  // status flags
+      greeting.append("\x08\x00", 2);  // flags high: PLUGIN_AUTH
+      greeting.push_back(0x15);        // auth plugin data length
+      greeting.append(10, '\0');
+      greeting.append("abcdefghijkl", 12);
+      greeting.push_back('\0');
+      greeting += "mysql_native_password";
+      greeting.push_back('\0');
+      check(looks_like_mysql_greeting(greeting) && !looks_like_mysql_greeting("x"),
+            "mysql greeting detection checks protocol 10");
+      MysqlGreeting parsed;
+      check(parse_greeting(greeting, &parsed) && parsed.server_version == "8.0.36" &&
+                parsed.thread_id == 7 && parsed.client_ssl &&
+                (parsed.capability_flags & kMysqlClientPluginAuth) != 0 &&
+                parsed.auth_plugin_name == "mysql_native_password",
+            "mysql greeting fields parse");
+
+      const std::string ssl = handshake_response(kMysqlClientSsl | 0x00000200, 32);
+      check(is_ssl_request(ssl), "mysql SSLRequest recognised");
+      check(!is_ssl_request(ssl.substr(0, 31)) &&
+                !is_ssl_request(handshake_response(0x00000200, 32)),
+            "mysql SSLRequest requires 32 bytes and CLIENT_SSL");
+      const std::string response = handshake_response(0x00000200, 32);
+      check(looks_like_handshake_response(response) && !looks_like_handshake_response(ssl) &&
+                !looks_like_handshake_response("short"),
+            "mysql handshake response recognition excludes SSLRequest");
+    }
+
+    // Conversation parser: auth produces no capture; SQL commands do.
+    {
+      MysqlConversationParser parser;
+      MysqlPacket pkt;
+      pkt.seq = 0;
+      pkt.payload = std::string(1, '\x0a') + "8.0.0\0";
+      parser.on_server_packet(pkt);
+      pkt.seq = 1;
+      pkt.payload = handshake_response(kMysqlClientSsl | 0x00000200, 32);
+      parser.on_client_packet(pkt);  // SSLRequest
+      pkt.seq = 2;
+      pkt.payload = handshake_response(0x00000200, 32);
+      parser.on_client_packet(pkt);  // HandshakeResponse41
+      pkt.seq = 3;
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);  // auth OK
+      check(parser.take_results().empty(), "mysql auth phase produces no captures");
+
+      // COM_QUERY + result set with one column and one row.
+      pkt.seq = 0;
+      pkt.payload = std::string(1, '\x03') + "SELECT 1";
+      parser.on_client_packet(pkt);
+      pkt.seq = 1;
+      pkt.payload = std::string(1, '\x01');
+      parser.on_server_packet(pkt);
+      pkt.seq = 2;
+      pkt.payload = lenenc_str("def") + lenenc_str("db") + lenenc_str("t") +
+                    lenenc_str("t") + lenenc_str("1") + lenenc_str("1");
+      parser.on_server_packet(pkt);
+      pkt.seq = 3;
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);  // EOF after columns
+      pkt.seq = 4;
+      pkt.payload = std::string("\x01" "1", 2);
+      parser.on_server_packet(pkt);  // row
+      pkt.seq = 5;
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);  // EOF after rows
+      auto results = parser.take_results();
+      check(results.size() == 1 && results[0].ok && results[0].sql == "SELECT 1" &&
+                results[0].command == "query" && results[0].row_count == 1 &&
+                results[0].column_count == 1 && results[0].columns.size() == 1 &&
+                results[0].columns[0] == "1" && results[0].request_bytes > 0 &&
+                results[0].response_bytes > 0,
+            "mysql COM_QUERY result set parses");
+
+      // COM_QUERY with multi-column/multi-row result set.
+      pkt.payload = std::string(1, '\x03') + "SELECT a, b FROM t";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string(1, '\x02');
+      parser.on_server_packet(pkt);
+      pkt.payload = lenenc_str("def") + lenenc_str("db") + lenenc_str("t") +
+                    lenenc_str("t") + lenenc_str("a") + lenenc_str("a");
+      parser.on_server_packet(pkt);
+      pkt.payload = lenenc_str("def") + lenenc_str("db") + lenenc_str("t") +
+                    lenenc_str("t") + lenenc_str("b") + lenenc_str("b");
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\x01" "1" "\x01" "2", 4);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\x01" "3" "\x01" "4", 4);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && results[0].row_count == 2 &&
+                results[0].column_count == 2 && results[0].columns.size() == 2 &&
+                results[0].columns[0] == "a" && results[0].columns[1] == "b",
+            "mysql multi-column result set parses");
+
+      // COM_QUERY OK response with affected rows / last insert id / warnings.
+      pkt.payload = std::string(1, '\x03') + "INSERT INTO t VALUES (1)";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x02\x05\x02\x00\x01\x00", 7);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && results[0].ok && results[0].has_ok_fields &&
+                results[0].affected_rows == 2 && results[0].last_insert_id == 5 &&
+                results[0].warnings == 1,
+            "mysql OK packet fields parse");
+
+      // COM_QUERY ERR response.
+      pkt.payload = std::string(1, '\x03') + "SELECT bad";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\xff\x28\x04#42000syntax error", 21);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && !results[0].ok && results[0].error_code == 1064 &&
+                results[0].error_message == "syntax error",
+            "mysql ERR packet fields parse");
+
+      // COM_INIT_DB and COM_STMT_PREPARE.
+      pkt.payload = std::string(1, '\x02') + "mydb";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string(1, '\x16') + "SELECT ?";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 12);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 2 && results[0].command == "init_db" &&
+                results[0].database == "mydb" && results[0].ok &&
+                results[1].command == "prepare" && results[1].sql == "SELECT ?",
+            "mysql COM_INIT_DB and COM_STMT_PREPARE parse");
+
+      // Other commands and malformed packets do not break later queries.
+      pkt.payload = std::string(1, '\x0e');  // COM_PING
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);
+      check(parser.take_results().empty(), "mysql non-SQL commands produce no captures");
+      pkt.payload = std::string("\xff\x01", 2);  // malformed ERR
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\xff", 1);
+      parser.on_server_packet(pkt);
+      parser.take_results();
+      pkt.payload = std::string(1, '\x03') + "SELECT 2";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && results[0].sql == "SELECT 2",
+            "mysql malformed traffic does not break later queries");
+
+      // Draft building and CaptureStore add_mysql.
+      CaptureStore store(8192);
+      CaptureDraft draft = build_mysql_capture_draft(results[0], "session-1", "mysql-tls");
+      check(draft.summary == "SELECT 2" && draft.fields.value("command", "") == "query" &&
+                draft.fields.value("ok", false) && draft.category == "mysql-tls",
+            "mysql capture draft fields are populated");
+      check(store.add_mysql(draft), "capture store accepts a mysql capture");
+      auto listed = store.list("mysql-tls", "", 10, 0);
+      check(store.count() == 1 && listed.value("total", 0) == 1 &&
+                listed["captures"][0].value("sql", "") == "SELECT 2" &&
+                listed["captures"][0].contains("errorCode") &&
+                listed["captures"][0].contains("rowCount") &&
+                listed["categories"].value("mysql-tls", 0) == 1,
+            "capture store mysql list fields are present");
+      nlohmann::json detail;
+      const std::string cid = listed["captures"][0].value("id", "");
+      check(store.get(cid, &detail) && detail.value("sql", "") == "SELECT 2" &&
+                detail.value("durationMs", -1) >= 0 &&
+                detail.contains("requestBytes") && detail.contains("responseBytes"),
+            "capture store mysql detail includes all fields");
+      check(CaptureStore::to_text(detail).find("sql: SELECT 2") != std::string::npos,
+            "capture store mysql text export includes the SQL");
+    }
+
+    // COM_QUERY with CLIENT_QUERY_ATTRIBUTES (MySQL 8 client format).
+    {
+      auto authenticate = [&](MysqlConversationParser* parser, std::uint32_t caps) {
+        MysqlPacket p;
+        p.seq = 0;
+        p.payload = std::string(1, '\x0a') + "8.0.46\0";
+        parser->on_server_packet(p);
+        p.seq = 1;
+        p.payload = handshake_response(caps, 32);
+        parser->on_client_packet(p);  // HandshakeResponse41
+        p.seq = 2;
+        p.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+        parser->on_server_packet(p);  // auth OK
+      };
+      auto send_ok_query = [&](MysqlConversationParser* parser,
+                               const std::string& payload, MysqlResult* out) {
+        MysqlPacket p;
+        p.seq = 0;
+        p.payload = payload;
+        parser->on_client_packet(p);
+        p.seq = 1;
+        p.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+        parser->on_server_packet(p);
+        auto results = parser->take_results();
+        if (results.size() == 1) *out = results[0];
+        return results.size() == 1;
+      };
+
+      // Real MySQL 8 client bytes: parameter_count=0, parameter_set_count=1.
+      MysqlConversationParser attributes_parser;
+      authenticate(&attributes_parser, kMysqlClientQueryAttributes | 0x00000200);
+      MysqlResult result;
+      check(send_ok_query(&attributes_parser,
+                          std::string("\x03\x00\x01SELECT 1 AS one", 18),
+                          &result) &&
+                result.sql == "SELECT 1 AS one" && result.command == "query" &&
+                result.ok && result.request_bytes == 22,
+            "mysql COM_QUERY strips CLIENT_QUERY_ATTRIBUTES prefix");
+      CaptureDraft query_draft =
+          build_mysql_capture_draft(result, "session-2", "mysql-tls");
+      check(query_draft.summary == "SELECT 1 AS one",
+            "mysql query-attributes capture summary drops prefix");
+
+      // parameter_count=1 with a VAR_STRING attribute value.
+      MysqlConversationParser attribute_arg_parser;
+      authenticate(&attribute_arg_parser,
+                   kMysqlClientQueryAttributes | 0x00000200);
+      std::string with_param;
+      with_param.push_back('\x03');  // COM_QUERY
+      with_param.push_back('\x01');  // parameter_count = 1
+      with_param.push_back('\x01');  // parameter_set_count = 1
+      with_param.push_back('\x00');  // null bitmap
+      with_param.push_back('\x01');  // new_params_bind_flag
+      with_param.push_back('\xfe');  // MYSQL_TYPE_STRING
+      with_param.push_back('\x00');  // type flags
+      with_param.append("\x01" "a", 2);  // parameter name "a"
+      with_param.append("\x01" "x", 2);  // value "x"
+      with_param += "SELECT 2";
+      MysqlResult arg_result;
+      check(send_ok_query(&attribute_arg_parser, with_param, &arg_result) &&
+                arg_result.sql == "SELECT 2" && arg_result.ok,
+            "mysql COM_QUERY skips query attribute values");
+
+      // Without the capability the old body format is unchanged.
+      MysqlConversationParser plain_parser;
+      authenticate(&plain_parser, 0x00000200);
+      MysqlResult plain_result;
+      check(send_ok_query(&plain_parser, std::string("\x03SELECT 3", 9),
+                          &plain_result) &&
+                plain_result.sql == "SELECT 3",
+            "mysql COM_QUERY without query attributes stays unchanged");
+
+      // Truncated attribute header drops the capture and keeps the connection.
+      MysqlConversationParser malformed_parser;
+      authenticate(&malformed_parser, kMysqlClientQueryAttributes | 0x00000200);
+      MysqlPacket malformed_packet;
+      malformed_packet.payload = std::string("\x03\x00", 2);
+      malformed_parser.on_client_packet(malformed_packet);
+      malformed_packet.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      malformed_parser.on_server_packet(malformed_packet);
+      check(malformed_parser.take_results().empty(),
+            "mysql malformed query attributes drop the capture");
+      MysqlResult next_result;
+      check(send_ok_query(&malformed_parser,
+                          std::string("\x03\x00\x01SELECT 4", 11),
+                          &next_result) &&
+                next_result.sql == "SELECT 4",
+            "mysql malformed query attributes keep later commands parseable");
+    }
+  }
+
+  // Capture store invariants: FIFO byte-limit eviction and single-entry
+  // truncation inside the byte budget.
+  {
+    nlohmann::json payload = binary_json(std::string("\x00\xff" "A", 3), kTrafficSampleBytes);
+    check(payload.value("length", 0) == 3 && payload.value("truncated", true) == false &&
+              payload.value("encoding", std::string()) == "base64" &&
+              payload.contains("hex") && payload.contains("base64") &&
+              !payload.contains("text"),
+          "binary payload JSON is binary-safe");
+    CaptureStore ring(400);
+    nlohmann::json first = {{"category", "plain-http"},
+                            {"summary", "GET http://example.com/one"},
+                            {"url", "http://example.com/one"},
+                            {"bytes", 10}};
+    check(ring.add(first), "capture store accepts first entry");
+    const std::string first_id = first.value("id", std::string());
+    nlohmann::json second = {{"category", "plain-http"},
+                             {"summary", "GET http://example.com/two"},
+                             {"url", "http://example.com/two"},
+                             {"bytes", 10}};
+    nlohmann::json third = {{"category", "plain-mysql"},
+                            {"summary", "SELECT 1"},
+                            {"sql", "SELECT 1"},
+                            {"bytes", 10}};
+    check(ring.add(second), "capture store accepts second entry");
+    check(ring.add(third), "capture store accepts third entry");
+    check(ring.bytes() <= ring.limit_bytes(), "capture store byte total stays within limit");
+    nlohmann::json ignored;
+    check(!ring.get(first_id, &ignored), "capture store evicts the oldest entry first");
+    const std::string third_id = third.value("id", std::string());
+    check(ring.get(third_id, &ignored) && ring.list("", "", 100, 0).value("total", 0) >= 1,
+          "capture store keeps the newest entry");
+
+    CaptureStore bounded(kCaptureMinLimitBytes);
+    CaptureDraft draft;
+    draft.session_id = "selfcheck-session";
+    draft.summary = "POST http://example.com/big";
+    draft.fields = {{"method", "POST"}, {"scheme", "http"},
+                    {"host", "example.com"}, {"url", "http://example.com/big"},
+                    {"path", "/big"}, {"requestHeaders", nlohmann::json::array()},
+                    {"status", 200}, {"responseHeaders", nlohmann::json::array()},
+                    {"contentType", "text/plain"}, {"requestBytes", 5},
+                    {"responseBytes", 20000}, {"bytes", 20005},
+                    {"startedAt", now_iso8601()}, {"durationMs", 1}};
+    draft.request_body = "hello";
+    draft.response_body = std::string(20000, 'A');
+    check(bounded.add_http(draft), "large capture is trimmed into the byte limit");
+    nlohmann::json detail;
+    check(bounded.bytes() <= bounded.limit_bytes() && bounded.count() == 1 &&
+              bounded.bytes() == bounded.list("", "", 100, 0).value("totalBytes", 0),
+            "trimmed capture keeps the hard byte invariant");
+    const auto queried = bounded.list("plain-http", "example.com", 100, 0);
+    check(queried.value("total", 0) == 1 && queried.value("totalBytes", 0) <= bounded.limit_bytes() &&
+              queried["categories"].value("https", -1) == 0 &&
+              queried["categories"].value("mysql-tls", -1) == 0 &&
+              queried["categories"].value("plain-mysql", -1) == 0,
+          "capture query filters, searches and reports fixed categories");
+    if (queried["captures"].is_array() && !queried["captures"].empty()) {
+      const std::string cap_id = queried["captures"][0].value("id", std::string());
+      check(bounded.get(cap_id, &detail) && detail.value("truncated", false) &&
+                detail.contains("responseBody") &&
+                detail["responseBody"].value("truncated", false),
+            "trimmed capture is marked truncated and retains body metadata");
+    }
+  }
+
+  // HTTP/1.1 incremental parser: fragmentation, chunked encoding, keep-alive
+  // pipelining and binary bodies.
+  {
+    Http1Parser parser(true);
+    const std::string request =
+        "POST /submit?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello";
+    for (char c : request) parser.feed(&c, 1);
+    auto messages = parser.take_messages();
+    check(!parser.failed() && messages.size() == 1 &&
+              messages[0].method == "POST" && messages[0].target == "/submit?x=1" &&
+              messages[0].body == "hello" && messages[0].body_length == 5,
+          "HTTP parser handles a byte-fragmented header and body");
+
+    Http1Parser chunked(true);
+    const std::string chunk_request =
+        "POST /chunk HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    for (std::size_t i = 0; i < chunk_request.size(); i += 7) {
+      chunked.feed(chunk_request.data() + i, std::min<std::size_t>(7, chunk_request.size() - i));
+    }
+    auto chunk_messages = chunked.take_messages();
+    check(!chunked.failed() && chunk_messages.size() == 1 &&
+              chunk_messages[0].body == "Wikipedia",
+          "HTTP parser decodes chunked transfer encoding across reads");
+
+    Http1Parser pipeline(true);
+    const std::string two = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n";
+    pipeline.feed(two.data(), two.size());
+    auto pipelined = pipeline.take_messages();
+    check(pipelined.size() == 2 && pipelined[0].target == "/one" &&
+              pipelined[1].target == "/two",
+          "HTTP parser handles two keep-alive requests in one read");
+
+    Http1Parser binary(true);
+    const std::string bin_head = "POST /bin HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n";
+    const std::string bin_body("\0\xff\nA", 4);
+    binary.feed(bin_head.data(), bin_head.size());
+    binary.feed(bin_body.data(), bin_body.size());
+    auto bin_messages = binary.take_messages();
+    check(bin_messages.size() == 1 && bin_messages[0].body == bin_body &&
+              bin_messages[0].body_length == 4,
+          "HTTP parser preserves binary bodies");
+
+    Http1Parser response(false);
+    const std::string resp =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+    response.feed(resp.data(), resp.size());
+    auto resp_messages = response.take_messages();
+    check(resp_messages.size() == 1 && resp_messages[0].status == 200 &&
+              resp_messages[0].body == "ok",
+          "HTTP response parser handles Content-Length");
+
+    Http1Parser bad(true);
+    const std::string garbage("\x00\x01\x02not-http\r\n\r\n", 17);
+    bad.feed(garbage.data(), garbage.size());
+    check(bad.failed(), "malformed HTTP is rejected without throwing");
+  }
+
+  // TLS ClientHello sniffing from static byte vectors, including TCP and
+  // multi-record fragmentation.
+  {
+    static const unsigned char kHello[] = {
+        0x16, 0x03, 0x01, 0x00, 0x62, 0x01, 0x00, 0x00, 0x5e, 0x03, 0x03, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x06, 0x13, 0x01,
+        0x13, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10,
+        0x00, 0x0e, 0x00, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65,
+        0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, 0x68,
+        0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31, 0x00, 0x2b,
+        0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03};
+    TlsClientHelloParser fragmented;
+    for (std::size_t i = 0; i < sizeof(kHello); i += 5) {
+      fragmented.feed(reinterpret_cast<const char*>(kHello + i),
+                      std::min<std::size_t>(5, sizeof(kHello) - i));
+    }
+    const auto& hello = fragmented.result();
+    check(fragmented.status() == TlsClientHelloParser::Status::Parsed &&
+              hello.sni == "example.com" && hello.alpn.size() == 2 &&
+              hello.alpn[0] == "h2" && hello.alpn[1] == "http/1.1" &&
+              hello.version == "TLSv1.3",
+          "TLS ClientHello parser extracts SNI, ALPN and supported version from fragments");
+
+    static const unsigned char kSplitA[] = {
+        0x16, 0x03, 0x01, 0x00, 0x0a, 0x01, 0x00, 0x00, 0x5e, 0x03, 0x03, 0x00,
+        0x01, 0x02, 0x03};
+    static const unsigned char kSplitB[] = {
+        0x16, 0x03, 0x01, 0x00, 0x58, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+        0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+        0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x06,
+        0x13, 0x01, 0x13, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x2f, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x0e, 0x00, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d, 0x70,
+        0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c,
+        0x02, 0x68, 0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31,
+        0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03};
+    TlsClientHelloParser records;
+    records.feed(reinterpret_cast<const char*>(kSplitA), sizeof(kSplitA));
+    records.feed(reinterpret_cast<const char*>(kSplitB), sizeof(kSplitB));
+    check(records.status() == TlsClientHelloParser::Status::Parsed &&
+              records.result().sni == "example.com",
+          "TLS ClientHello parser reassembles multiple TLS handshake records");
+
+    TlsClientHelloParser not_tls;
+    const std::string http("GET / HTTP/1.1\r\n\r\n");
+    not_tls.feed(http.data(), http.size());
+    check(not_tls.status() == TlsClientHelloParser::Status::NotTls,
+          "TLS parser rejects plaintext HTTP as non-TLS");
+
+    TlsClientHelloParser malformed;
+    static const unsigned char kBad[] = {0x16, 0x03, 0x01, 0x7f, 0xff, 0x01};
+    malformed.feed(reinterpret_cast<const char*>(kBad), sizeof(kBad));
+    malformed.finish();
+    check(malformed.status() == TlsClientHelloParser::Status::Failed,
+          "malformed TLS ClientHello fails safely");
+  }
+
+  // Forwarding sniff helpers: prefix classification, FIFO HTTP exchange pairs
+  // and capture draft/export formatting.
+  {
+    check(classify_forward_prefix("") == ForwardProtocol::NeedMore &&
+              classify_forward_prefix(std::string("\x16\x03\x01", 3)) ==
+                  ForwardProtocol::Tls &&
+              classify_forward_prefix("GET ") == ForwardProtocol::Http &&
+              classify_forward_prefix("GE") == ForwardProtocol::NeedMore &&
+              classify_forward_prefix(std::string("\x00\x01", 2)) ==
+                  ForwardProtocol::Other,
+          "forward prefix classifier separates TLS, HTTP and binary streams");
+    Http1ExchangeTracker tracker;
+    Http1Parser req_parser(true);
+    Http1Parser resp_parser(false);
+    const std::string req1 = "GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    const std::string req2 = "POST /data HTTP/1.1\r\nHost: example.com:8080\r\n"
+                             "Content-Length: 5\r\n\r\nhello";
+    req_parser.feed(req1.data(), req1.size());
+    req_parser.feed(req2.data(), req2.size());
+    for (auto& message : req_parser.take_messages()) {
+      tracker.on_request(std::move(message), 1000, "2026-01-01T00:00:00Z");
+    }
+    const std::string resp1 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                              "Content-Length: 2\r\n\r\nok";
+    const std::string resp2 = "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\n"
+                              "Content-Length: 5\r\n\r\nworld";
+    resp_parser.feed(resp1.data(), resp1.size());
+    resp_parser.feed(resp2.data(), resp2.size());
+    for (auto& message : resp_parser.take_messages()) {
+      tracker.on_response(std::move(message), 1042);
+    }
+    auto exchanges = tracker.take_exchanges();
+    check(exchanges.size() == 2 && tracker.pending_requests() == 0 &&
+              exchanges[0].request.target == "/ok" && exchanges[0].response.status == 200 &&
+              exchanges[1].request.target == "/data" && exchanges[1].response.status == 201 &&
+              exchanges[1].duration_ms == 42,
+          "HTTP exchange tracker pairs pipelined keep-alive responses in FIFO order");
+    if (exchanges.size() == 2) {
+      const auto first_draft = build_http_capture_draft(
+          exchanges[0].request, exchanges[0].response, "sess-1", "127.0.0.1",
+          exchanges[0].started_ms, exchanges[0].duration_ms, exchanges[0].started_at);
+      check(first_draft.category == "plain-http" &&
+                first_draft.summary == "GET http://example.com/ok" &&
+                first_draft.fields.value("url", std::string()) ==
+                    "http://example.com/ok" &&
+                first_draft.fields.value("path", std::string()) == "/ok" &&
+                first_draft.fields.value("status", 0) == 200 &&
+                first_draft.fields.value("contentType", std::string()) == "text/plain" &&
+                first_draft.response_body == "ok",
+            "HTTP capture draft carries request/response fields and body");
+      const auto second_draft = build_http_capture_draft(
+          exchanges[1].request, exchanges[1].response, "sess-1", "127.0.0.1",
+          exchanges[1].started_ms, exchanges[1].duration_ms, exchanges[1].started_at);
+      check(second_draft.fields.value("host", std::string()) == "example.com:8080" &&
+                second_draft.summary == "POST http://example.com:8080/data" &&
+                second_draft.request_body == "hello",
+            "HTTP capture draft keeps the request Host header including its port");
+      const auto https_draft = build_http_capture_draft(
+          exchanges[0].request, exchanges[0].response, "sess-1", "127.0.0.1",
+          exchanges[0].started_ms, exchanges[0].duration_ms, exchanges[0].started_at,
+          "https");
+      check(https_draft.category == "https" &&
+                https_draft.summary == "GET https://example.com/ok" &&
+                https_draft.fields.value("scheme", std::string()) == "https" &&
+                https_draft.fields.value("url", std::string()) == "https://example.com/ok",
+            "HTTPS capture draft uses the https category, scheme and URL");
+      CaptureStore exportable;
+      check(exportable.add_http(first_draft), "HTTP draft inserts into the capture store");
+      const auto listed = exportable.list("plain-http", "example.com", 10, 0);
+      const std::string capture_id =
+          listed["captures"].is_array() && !listed["captures"].empty()
+              ? listed["captures"][0].value("id", std::string())
+              : std::string();
+      nlohmann::json detail;
+      check(!capture_id.empty() && exportable.get(capture_id, &detail),
+            "HTTP capture detail can be fetched by id");
+      CaptureExport json_export;
+      CaptureExport text_export;
+      check(capture_export_data(detail, "json", &json_export) &&
+                json_export.filename.rfind("uvscope-capture-plain-http-", 0) == 0 &&
+                json_export.filename.size() > 5 &&
+                json_export.filename.substr(json_export.filename.size() - 5) == ".json" &&
+                json_export.content_type.find("application/json") != std::string::npos &&
+                nlohmann::json::parse(json_export.body, nullptr, false).is_object(),
+            "capture export builds a JSON attachment");
+      check(capture_export_data(detail, "text", &text_export) &&
+                text_export.filename.size() > 4 &&
+                text_export.filename.substr(text_export.filename.size() - 4) == ".txt" &&
+                text_export.body.find("GET http://example.com/ok") != std::string::npos,
+            "capture export builds a text attachment");
+      CaptureExport bad_export;
+      check(!capture_export_data(detail, "xml", &bad_export),
+            "capture export rejects unknown formats");
+    }
+    Http1ExchangeTracker discarded;
+    Http1Message orphan_response;
+    orphan_response.status = 200;
+    orphan_response.total_bytes = 12;
+    discarded.on_response(std::move(orphan_response), 2000);
+    check(discarded.take_exchanges().empty(),
+          "HTTP exchange tracker discards responses without a request");
+  }
+
   const auto temp = std::filesystem::temp_directory_path() / ("uvscope-selfcheck-" + random_hex(6));
   std::string error;
   check(ensure_directory(temp, &error), "temporary data directory created");
+
+  // Ephemeral MITM certificate generation and certificate pair resolution.
+  {
+    std::string cert_pem;
+    std::string key_pem;
+    std::string cert_error;
+    check(generate_ephemeral_certificate(&cert_pem, &key_pem, &cert_error),
+          "ephemeral MITM certificate generated");
+    const auto info = inspect_certificate(cert_pem, &cert_error);
+    bool has_localhost = false;
+    bool has_loopback_v4 = false;
+    bool has_loopback_v6 = false;
+    if (info.is_object() && info.contains("san") && info["san"].is_array()) {
+      for (const auto& entry : info["san"]) {
+        const std::string type = entry.value("type", std::string());
+        const std::string value = entry.value("value", std::string());
+        if (type == "DNS" && value == "localhost") has_localhost = true;
+        if (type == "IP" && value == "127.0.0.1") has_loopback_v4 = true;
+        if (type == "IP" && value == "::1") has_loopback_v6 = true;
+      }
+    }
+    check(info.is_object() && has_localhost && has_loopback_v4 && has_loopback_v6,
+          "ephemeral certificate carries CN=localhost SAN entries");
+    const std::string signature =
+        info.is_object() ? info.value("signatureAlgorithm", std::string()) : std::string();
+    check(signature.find("sha256") != std::string::npos,
+          "ephemeral certificate uses SHA-256 signatures");
+    check(validate_certificate_pair(cert_pem, key_pem, &cert_error),
+          "ephemeral certificate matches its private key");
+
+    std::string other_cert;
+    std::string other_key;
+    check(generate_ephemeral_certificate(&other_cert, &other_key, &cert_error),
+          "second ephemeral certificate generated");
+    cert_error.clear();
+    const bool mismatched = validate_certificate_pair(cert_pem, other_key, &cert_error);
+    check(!mismatched && cert_error.find("certificate") != std::string::npos &&
+              cert_error.find("key") != std::string::npos,
+          "mismatched certificate and private key are rejected");
+    cert_error.clear();
+    check(!validate_certificate_pair("not a certificate", key_pem, &cert_error) &&
+              !cert_error.empty(),
+          "corrupted certificate PEM is rejected");
+
+    const auto cert_root = temp / "mitm-certs";
+    std::error_code ec;
+    std::filesystem::create_directories(cert_root, ec);
+    ResolvedCertificate resolved;
+    cert_error.clear();
+    check(!resolve_certificate("missing", "", "", cert_root, &resolved, &cert_error) &&
+              cert_error.find("certificate not found") != std::string::npos,
+          "managed certId resolution reports a missing certificate");
+    const std::string cert_id = "deadbeefdeadbeefdeadbeef";
+    std::filesystem::create_directories(cert_root / cert_id, ec);
+    check(write_file(cert_root / cert_id / "cert.pem", cert_pem) &&
+              write_file(cert_root / cert_id / "key.pem", key_pem),
+          "managed test certificate files written");
+    cert_error.clear();
+    check(resolve_certificate(cert_id, "", "", cert_root, &resolved, &cert_error) &&
+              !resolved.ephemeral && resolved.cert_pem == cert_pem &&
+              resolved.key_pem == key_pem,
+          "managed certId resolves cert.pem and key.pem");
+    cert_error.clear();
+    check(resolve_certificate("", "", "", cert_root, &resolved, &cert_error) &&
+              resolved.ephemeral && !resolved.cert_pem.empty(),
+          "empty listener certificate configuration resolves to an ephemeral pair");
+    cert_error.clear();
+    check(!resolve_certificate("", cert_pem, "", cert_root, &resolved, &cert_error),
+          "resolve rejects a certificate without its private key");
+  }
 
   // Secret store: round-trip plus the two failure directions that matter.
   {

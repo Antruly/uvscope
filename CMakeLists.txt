@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 project(uvscope
-  VERSION 1.1.1
+  VERSION 1.1.2
   DESCRIPTION "A libuvcpp-powered multi-protocol web debugging workbench and gateway"
   HOMEPAGE_URL "https://github.com/Antruly/uvscope"
   LANGUAGES CXX)
@@ -145,7 +145,7 @@ endif()
 # libuvcpp was built against; it is also the event loop shared by the daemon.
 find_library(UVSCOPE_LIBUV_LIBRARY
   NAMES uv libuv
-  HINTS ${CMAKE_PREFIX_PATH}/lib /opt/homebrew/lib /usr/local/lib
+  HINTS ${UVCPP_LIBRARY_DIR} ${CMAKE_PREFIX_PATH}/lib /opt/homebrew/lib /usr/local/lib
   DOC "libuv runtime library")
 if(NOT UVSCOPE_LIBUV_LIBRARY)
   message(FATAL_ERROR "libuv library was not found; install libuv development files")
@@ -165,6 +165,7 @@ set(UVSCOPE_SOURCES
   src/main.cpp
   src/application.cpp
   src/auth.cpp
+  src/capture_store.cpp
   src/certificate.cpp
   src/certificate_manager.cpp
   src/command_seed.cpp
@@ -175,9 +176,12 @@ set(UVSCOPE_SOURCES
   src/http_probe.cpp
   src/ipc.cpp
   src/listener_child.cpp
+  src/mitm_certs.cpp
+  src/mysql_protocol.cpp
   src/net_probe.cpp
   src/preview_store.cpp
   src/process_manager.cpp
+  src/protocol_sniff.cpp
   src/quic_manager.cpp
   src/proxy_manager.cpp
   src/proxy_child.cpp

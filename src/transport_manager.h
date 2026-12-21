@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -16,7 +17,8 @@ namespace uvscope {
 // stalled target can never block the control plane.
 class TransportManager {
  public:
-  explicit TransportManager(std::string executable_path = "");
+  explicit TransportManager(std::string executable_path = "",
+                            std::filesystem::path certs_dir = {});
   ~TransportManager();
 
   TransportManager(const TransportManager&) = delete;
@@ -62,6 +64,19 @@ class TransportManager {
   bool listener_close_session(const std::string& id,
                               const std::string& session_id,
                               std::string* error);
+  nlohmann::json listener_traffic(const std::string& id, std::uint64_t after,
+                                  int limit) const;
+  bool listener_clear_traffic(const std::string& id, std::string* error);
+  nlohmann::json listener_captures(const std::string& id,
+                                   const std::string& category,
+                                   const std::string& q, int limit,
+                                   int offset) const;
+  nlohmann::json listener_capture(const std::string& id,
+                                  const std::string& cid) const;
+  nlohmann::json listener_capture_export(const std::string& id,
+                                         const std::string& cid,
+                                         const std::string& format) const;
+  bool listener_clear_captures(const std::string& id, std::string* error);
 
  private:
   struct Impl;

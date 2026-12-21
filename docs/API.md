@@ -63,7 +63,8 @@ Each module must be enabled in Settings and the role must have `debug`.
 | POST | `/api/tcp/sessions/:id/send` | `{payload, encoding}` → queue a write |
 | DELETE | `/api/tcp/sessions/:id` | Close a session |
 | GET | `/api/transport/listeners` | List configured TCP/UDP listeners and runtime state |
-| POST | `/api/transport/listeners` | `{transport, name, host, port, autoStart, start}` |
+| POST | `/api/transport/listeners` | `{transport, name, host, port, autoStart, isolated, forwardHost, forwardPort, sniff, intercept, cacheLimitBytes, certId, certPem, keyPem, start}` |
+| PATCH | `/api/transport/listeners/:id` | Update `name`, `forwardHost`, `forwardPort`, `sniff`, `intercept`, `cacheLimitBytes`, `autoStart`, `isolated` or cert fields; restarts a running listener |
 | GET | `/api/transport/listeners/:id` | One listener snapshot |
 | POST | `/api/transport/listeners/:id/start` | Start a listener |
 | POST | `/api/transport/listeners/:id/stop` | Stop a listener |
@@ -71,8 +72,14 @@ Each module must be enabled in Settings and the role must have `debug`.
 | GET | `/api/transport/listeners/:id/events?after=&limit=` | Listener event log |
 | GET | `/api/transport/listeners/:id/sessions` | Accepted TCP sessions |
 | GET | `/api/transport/listeners/:id/sessions/:sid/events?after=&limit=` | Accepted session event log |
-| POST | `/api/transport/listeners/:id/send` | TCP: `{sessionId, payload, encoding}`; UDP: `{peerHost, peerPort, payload, encoding}` |
+| POST | `/api/transport/listeners/:id/send` | TCP: `{sessionId, payload, encoding}`; UDP: `{peerHost, peerPort, payload, encoding}` (rejected for forwarding listeners) |
 | DELETE | `/api/transport/listeners/:id/sessions/:sid` | Close one accepted TCP session |
+| GET | `/api/transport/listeners/:id/traffic?after=&limit=` | Forwarded raw traffic events (`after` default 0, `limit` default 200, max 500) |
+| DELETE | `/api/transport/listeners/:id/traffic` | Clear the traffic ring |
+| GET | `/api/transport/listeners/:id/captures?category=&q=&limit=&offset=` | List captures newest-first (`limit` default 100, max 500; `offset` default 0) |
+| DELETE | `/api/transport/listeners/:id/captures` | Clear the capture cache |
+| GET | `/api/transport/listeners/:id/captures/:cid` | One capture with full headers and bodies |
+| GET | `/api/transport/listeners/:id/captures/:cid/export?format=json\|text` | Download one capture as attachment |
 | GET | `/api/socks5/servers` | List configured SOCKS5 servers and runtime state |
 | POST | `/api/socks5/servers` | `{name, host, port, username, password, autoStart, start, isolated}` |
 | GET | `/api/socks5/servers/:id` | One SOCKS5 server snapshot |
@@ -376,18 +383,199 @@ the ordered rule list and the default action. All of it is admin-only (`admin.se
 `POST /api/transport/listeners` binds a local port; `transport` is `tcp` or `udp`. TCP listeners
 produce accepted-session records with `peer`, `state`, byte counters and a per-session event log.
 UDP listeners produce `datagram` and `sent` events with `peer` and `payload`; replies use the
-numeric peer host/port from the datagram log.
+numeric peer host/port from the datagram log when direct send is enabled.
+
+New listener fields:
+
+- `forwardHost` / `forwardPort`: optional upstream target. Both are required together;
+  `forwardPort` must be 1–65535 and the target must not loop back to the listener's own
+  `host:port`. Hostnames, IPv4 and IPv6 are resolved asynchronously with `uv_getaddrinfo`.
+- `sniff` (default `false`): parse forwarded TCP streams for cleartext HTTP, TLS ClientHello
+  metadata and plain MySQL commands. UDP listeners accept the flag but do not parse datagrams.
+- `intercept` (default `""`): `""`, `"https"` or `"mysql-tls"`. `"https"` runs HTTPS
+  man-in-the-middle interception and `"mysql-tls"` runs MySQL TLS man-in-the-middle interception
+  (see below). Any non-empty `intercept` requires `transport: "tcp"` and an upstream
+  `forwardHost`/`forwardPort` target; missing targets return
+  `intercept requires an upstream forward target`. UDP interception is rejected during validation.
+- `cacheLimitBytes`: capture cache byte budget, 65536–536870912 (default 4 MiB). Changing it via
+  `PATCH` updates the running in-process cache immediately and evicts oldest entries if needed.
+- `certId`, `certPem`, `keyPem`, `hasCertKey`: server certificate material for `intercept: "https"`
+  and `intercept: "mysql-tls"` (identical rules and resolution order). Custom PEM pairs are stored
+  under `<data>/listeners/<id>/` with mode 0600; `certId` and custom PEM are mutually exclusive and
+  a `certId` must reference a managed certificate. The API never returns PEM or private key
+  material; `hasCertKey` reports whether certificate material was configured (`certId` or custom
+  PEM; `false` for an ephemeral certificate).
+
+TCP forwarding: on accept the listener resolves and connects to the upstream asynchronously with a
+5-second timeout. DNS/connect failures or a refused connection record an `error` session event,
+close that client and leave the listener `listening`. Once connected, bytes are relayed full-duplex
+(`c2s` records `receivedBytes` plus session `recv` events, `s2c` records `sentBytes` plus session
+`send` events). Each direction uses one in-flight write and a bounded queue; queued bytes above
+1 MiB close the session with a buffer limit error. Either side's EOF tears down both sides.
+`POST .../send` is rejected with HTTP 400 and `listener is forwarding; direct send is disabled`.
+
+With `sniff: true` on a forwarding TCP listener:
+
+- A stream whose first byte is `0x16` is fed to the TLS ClientHello parser (fragmented reads are
+  reassembled). Once parsed, the listener and session logs receive a `tls-hello` event with
+  `sessionId`, `sni`, `alpn[]` and `version`; parsing for that connection then stops.
+- A stream starting with an HTTP method and space is parsed per direction with keep-alive,
+  Content-Length and chunked support. Requests and responses are paired FIFO (pipelining and
+  multiple requests per connection work). A pair becomes a `plain-http` capture when the response
+  completes, and an EOF-delimited response body is finalized on upstream EOF. Unpaired requests at
+  EOF are discarded. Capture `host` is the request `Host` header (including any port), or the
+  listener host when the header is missing; `url` is `http://<host><target>`. Parsing failures stop
+  sniffing that direction without affecting forwarding.
+- Plain MySQL is detected from the **upstream** (s2c) first packet: a Protocol 10 greeting
+  (sequence byte 0, payload byte `0x0a`). Once detected, both directions are framed into MySQL
+  packets (3-byte little-endian length, sequence byte, payload) and fed to the conversation
+  parser. The authentication phase produces no capture; after the server answers the handshake
+  with OK/ERR, each completed `COM_QUERY`, `COM_STMT_PREPARE` or `COM_INIT_DB` response becomes a
+  `plain-mysql` capture (unfinished requests at EOF are dropped). First-packet classification
+  tolerates fragmentation, buffers at most 64 KiB per direction and treats overflow or unknown
+  bytes as `Other` (forwarded unchanged, no further parsing). Malformed MySQL stops parsing for
+  that connection without affecting forwarding.
+- Other protocols (binary or unknown) are forwarded unchanged and produce no capture or TLS event.
+
+HTTPS interception (`intercept: "https"`): on accept the listener terminates TLS with the client,
+dials the upstream and relays decrypted plaintext between the two TLS sessions. Certificate
+resolution happens once when the listener starts (and is cached for that listener lifetime):
+
+1. `certId` non-empty: reads `<data>/certs/<id>/cert.pem` and `key.pem` from the managed
+   certificate store. A missing or unreadable certificate fails the start with
+   `certificate not found: <id>`.
+2. `certPem`/`keyPem` non-empty: uses the provided PEM pair. Both must be present.
+3. Both empty: generates a temporary self-signed RSA 2048 certificate (`CN=localhost`, SAN
+   `DNS:localhost, IP:127.0.0.1, IP:::1`, 7 days, SHA-256, `serverAuth` EKU). It is never written
+   to the database or returned by any API response.
+
+The certificate and private key must parse and match; parse errors and mismatches fail the start
+with an error mentioning the certificate/key and leave the listener in `error`. For
+`isolated: true`, `certId` is resolved in the parent and the PEM pair is passed to the child over
+the private local IPC channel; the child never needs the certificate directory.
+
+TLS behavior:
+
+- Client side: TLS 1.2/1.3 server handshake with 10-second timeout. ALPN selects only `http/1.1`
+  when the client offers it; clients with no ALPN (or only `h2`) still complete the handshake
+  without negotiating a protocol. On success the listener and session event logs receive
+  `{type: "tls-ready", sessionId, version, alpn, sni}`.
+- Upstream side: the existing asynchronous TCP connect (5-second timeout) is followed by a TLS
+  client handshake (10-second timeout) with SNI set to `forwardHost` when it is a hostname.
+  Upstream certificate verification is intentionally disabled (`VERIFY_NONE`) because this is a
+  local debugging proxy. Failures record a session `error` event mentioning `upstream tls` and
+  close both sides.
+- Decrypted relay: plaintext is relayed full-duplex with one in-flight write per direction and the
+  same 1 MiB queue limit as plain forwarding. Either side's EOF or error tears down both TLS
+  sessions and sockets. Listener stop/remove closes every active HTTPS session; a handshake
+  failure (for example a plaintext client or binary bytes sent to the HTTPS port) records a
+  session `error` event, closes that session and leaves the listener `listening`.
+- Traffic log and session byte counters record **decrypted plaintext** for `intercept: "https"`:
+  `c2s`/`s2c` traffic payloads, session `recv`/`send` events and `receivedBytes`/`sentBytes` are
+  plaintext bytes, not TLS ciphertext. Ordinary TCP forwarding records raw wire bytes.
+- With `sniff: true`, decrypted plaintext is fed to the HTTP/1.x parser and paired exchanges become
+  `https` captures (`category: "https"`, `scheme: "https"`, `url: "https://" + host + target`,
+  `summary: "<METHOD> https://<host><target>"`, same remaining fields as `plain-http`). Non-HTTP
+  plaintext is relayed normally without a capture, and parse failures never affect forwarding.
+  With `sniff: false`, no captures are produced (traffic still logs plaintext).
+
+MySQL TLS interception (`intercept: "mysql-tls"`): certificate resolution, custom PEM storage,
+ephemeral certificate generation, validation failures and isolated-child IPC delivery are shared
+with HTTPS interception (see above). The connection flow is MySQL-specific:
+
+1. On accept the listener connects asynchronously to `forwardHost:forwardPort` (5-second
+   timeout) and reads the upstream MySQL greeting with a packet framer (10-second timeout). The
+   complete greeting packet is forwarded unchanged to the client and logged as raw `s2c`
+   plaintext traffic.
+2. The listener waits for the client's first complete MySQL packet. If it is an **SSLRequest**
+   (32-byte payload with `CLIENT_SSL` set):
+   - the exact SSLRequest packet bytes (4-byte header plus payload) are written unchanged to the
+     upstream TCP socket and logged as raw `c2s` plaintext traffic;
+   - a TLS 1.2/1.3 server handshake is started with the client using the resolved certificate
+     while a TLS 1.2/1.3 client handshake (SNI = `forwardHost` when it is a hostname, certificate
+     verification disabled / `VERIFY_NONE` because this is a local debugging proxy) is started
+     with the upstream. Any TLS ClientHello bytes that arrived coalesced in the same read right
+     after the SSLRequest are fed to the server TLS engine, not lost;
+   - once both handshakes complete, decrypted plaintext is relayed full-duplex with one
+     in-flight write per direction and the same 1 MiB queue bound as plain forwarding. A
+     `tls-ready` event is emitted when the client-side handshake succeeds.
+3. If the client's first packet is **not** an SSLRequest (plaintext MySQL client response), the
+   listener forwards it unchanged to the upstream and continues plaintext full-duplex relaying;
+   MySQL parsing still runs but captures use `category: "plain-mysql"`.
+4. A non-standard ClientHello sent directly to the port without an SSLRequest is rejected with a
+   session `error` event and the connection is closed; it is not forwarded.
+
+Capture, traffic and error semantics:
+
+- Greeting and SSLRequest are recorded as raw plaintext traffic/byte counters; after TLS is
+  established, traffic payloads (`c2s`/`s2c`), per-session `recv`/`send` events and
+  `receivedBytes`/`sentBytes` contain **decrypted plaintext**, never TLS ciphertext.
+- Authentication packets produce no capture; only completed SQL commands are stored. With
+  `sniff: true` the decrypted stream is parsed and captures use `category: "mysql-tls"` (or
+  `"plain-mysql"` for plaintext fallback). With `sniff: false` no captures are produced (traffic
+  still logs plaintext).
+- Client TLS handshake failures, upstream TLS handshake failures, timeouts (10 seconds) and
+  invalid/garbage MySQL packets record a session `error` event with a readable `mysql`/`tls`
+  reason, close both sides and leave the listener `listening`. Upstream connect failures follow
+  the ordinary forwarding rules. Stopping, removing or patching the listener closes all active
+  sessions including TLS sessions.
+
+UDP forwarding: each client address gets its own upstream UDP socket (resolved asynchronously).
+Client datagrams are forwarded upstream and upstream replies return to the original client.
+Datagrams still emit `datagram` events on receipt and `sent` events when a reply is delivered;
+traffic is logged as `c2s`/`s2c` with the client `host:port` as `sessionId`, and listener
+`receivedBytes`/`sentBytes` are updated. Idle client mappings are removed after 60 seconds.
+`sniff` is ignored for UDP. The listener `POST .../send` endpoint is also disabled for forwarding
+UDP listeners because replies go to each client's upstream mapping.
+
+Traffic log (`GET .../traffic?after=&limit=`): returns `{ok, events[], firstSeq, nextSeq}`. Each
+event is `{seq, at, sessionId, direction, payload}` where `direction` is `c2s` or `s2c` and
+`payload` is the binary-safe payload object (up to a 16 KiB sample; `length` is the original byte
+count). The ring retains 2000 events / 4 MiB per listener. `DELETE .../traffic` returns `{ok:true}`.
+
+Capture API:
+
+- `GET .../captures?category=&q=&limit=&offset=` returns
+  `{ok, captures[], total, totalBytes, limitBytes, categories, firstSeq, nextSeq}`. Captures are
+  ordered newest-first by `seq`; `total` is the number of matching entries before pagination and
+  `captures` omits request/response headers and bodies. `firstSeq` is the oldest retained entry
+  sequence (0 when empty); `nextSeq` is the newest assigned sequence (0 when empty or cleared). `q` is a case-insensitive substring search
+  over summary, URL, SQL, host, path, method, command, database, error message, columns, headers
+  and bodies. `category` must be empty or one of
+  `https`, `mysql-tls`, `plain-http`, `plain-mysql`; any other value returns HTTP 400
+  `unknown capture category`. `categories` always reports all four counters. Entries are evicted
+  oldest-first when serialized bytes exceed `cacheLimitBytes` or entries exceed 5000.
+- `GET .../captures/:cid` returns `{ok, capture}` with full details; an unknown capture or listener
+  returns HTTP 404 `capture not found` / `not_found`.
+- `GET .../captures/:cid/export` returns an attachment with
+  `Content-Disposition: attachment; filename="uvscope-capture-<category>-<id>.json"` (or `.txt`
+  with `?format=text`). `format` defaults to `json`; JSON uses
+  `application/json; charset=utf-8` (pretty-printed capture object) and `text` uses
+  `text/plain; charset=utf-8` (plain text rendering). Unknown formats return HTTP 400.
+- `DELETE .../captures` clears the cache and returns `{ok:true}`.
+
+Capture cache lifecycle: `PATCH` restarts a running listener but keeps the in-process capture cache
+and traffic ring; `cacheLimitBytes` is applied and may immediately evict entries. For an
+`isolated: true` listener the cache lives in the child process, so switching isolation or a child
+restart starts with an empty cache. The traffic and capture endpoints, including export and clear,
+are proxied over IPC for isolated listeners; if an isolated listener is stopped they return empty
+results (or 404 for a single capture).
 
 `isolated: true` runs the listener in a `--listener-child` process. Its snapshot includes
-`isolated` and `pid`, and session send / close / event reads are proxied over IPC. The
-desired-state supervisor restarts a crashed child with a new `pid`; `POST .../stop` clears the
-desired state and `POST .../start` re-arms it. Deleting the listener unregisters it first, then
-stops and reaps the child.
+`isolated` and `pid`, and session send / close / event reads, traffic, captures and export are
+proxied over IPC. The desired-state supervisor restarts a crashed child with a new `pid`;
+`POST .../stop` clears the desired state and `POST .../start` re-arms it. Deleting the listener
+unregisters it first, then stops and reaps the child.
 
 Listener states are `stopped`, `starting`, `listening`, `stopping` and `error`. A listener error
 keeps the config; fix the port and start it again. Listener configs are stored in SQLite settings
 and auto-started when `autoStart` is true. Limits mirror the TCP session limits; accepted sessions
 are retained up to 128 per listener.
+
+`PATCH /api/transport/listeners/:id` validates the merged configuration, stops a running listener,
+applies the new settings, persists them and restarts it when it was running or desired by the
+supervisor. Changing `isolated` stops the old runtime (child or in-process) and starts the new one.
+`transport`, `host` and `port` cannot be changed while a listener is running.
 
 ### Managed certificates
 

@@ -6,6 +6,40 @@ All notable changes to uvscope are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-22
+
+### Added
+
+- **TCP/UDP port forwarding listeners.** Listener configs gain `forwardHost`/`forwardPort` (IPv4,
+  IPv6 and hostnames resolved asynchronously), dual-direction forwarding with bounded write queues,
+  a 5 s upstream connect timeout and `PATCH /api/transport/listeners/:id` updates that restart a
+  running listener. Direct `POST .../send` is rejected for forwarding listeners.
+- **Live binary traffic log.** Per-listener ring of `c2s`/`s2c` chunks with binary-safe payload
+  objects, exposed at `GET/DELETE /api/transport/listeners/:id/traffic` and rendered in the UI with
+  ASCII/Hex switching and a clear-screen action.
+- **Protocol sniffing.** Forwarded TCP streams are parsed incrementally for HTTP/1.1 exchanges
+  (fragmentation, keep-alive, pipelining, chunked and EOF bodies), TLS ClientHello metadata
+  (SNI/ALPN/version, fragmented handshakes) and cleartext MySQL queries.
+- **HTTPS man-in-the-middle interception.** `intercept: "https"` terminates TLS with a managed
+  certificate (`certId`), custom PEM pair or an ephemeral self-signed certificate, dials the
+  upstream over TLS and parses the decrypted HTTP/1.1 exchanges into `https` captures.
+- **MySQL TLS interception.** `intercept: "mysql-tls"` relays the MySQL handshake, upgrades the
+  client side with TLS when the client sends an SSLRequest, dials the upstream over TLS and records
+  `COM_QUERY` SQL, result-set row/column counts, OK and ERR summaries as `mysql-tls` captures.
+  Clients that do not request TLS keep working and produce `plain-mysql` captures.
+- **Capture cache and API.** Four capture categories (`https`, `mysql-tls`, `plain-http`,
+  `plain-mysql`), a byte-bounded FIFO cache (`cacheLimitBytes`, 64 KiB–512 MiB), search/category
+  filters, single-entry detail, attachment export (`json`/`text`) and clear endpoints; all capture
+  and traffic APIs are proxied over IPC for `isolated: true` child listeners.
+- **Listener UI.** The TCP/UDP servers view now edits forwarding, sniffing, interception, certificate
+  source and cache-limit fields, and adds live traffic and capture panels with category tabs,
+  search, detail inspection, copy/export and cache usage.
+
+### Fixed
+
+- **MySQL 8 query attributes.** `COM_QUERY` SQL no longer includes the
+  `CLIENT_QUERY_ATTRIBUTES` prefix sent by MySQL 8 clients; captures store the bare SQL text.
+
 ## [1.1.1] - 2026-12-07
 
 ### Fixed
