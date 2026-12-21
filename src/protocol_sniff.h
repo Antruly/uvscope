@@ -2,8 +2,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <vector>
+
+#include "capture_store.h"
 
 namespace uvscope {
 
@@ -96,5 +99,52 @@ class TlsClientHelloParser {
 
 std::string tls_version_name(std::uint16_t version);
 bool looks_like_http_method_prefix(const std::string& bytes);
+
+// Classifies the first bytes of a forwarded stream. TLS starts with a
+// handshake record (0x16); cleartext HTTP starts with a known method token.
+enum class ForwardProtocol { NeedMore, Tls, Http, Other };
+ForwardProtocol classify_forward_prefix(const std::string& bytes);
+
+enum class HttpPrefix { NeedMore, Http, Other };
+HttpPrefix classify_http_method_prefix(const std::string& bytes);
+
+// One completed request/response pair observed on a forwarded HTTP/1.x
+// connection. Unpaired requests are discarded when the connection ends.
+struct HttpExchange {
+  Http1Message request;
+  Http1Message response;
+  std::int64_t started_ms = 0;
+  std::int64_t duration_ms = 0;
+  std::string started_at;
+};
+
+// FIFO request/response pairing for keep-alive and pipelined HTTP/1.x.
+class Http1ExchangeTracker {
+ public:
+  void on_request(Http1Message message, std::int64_t now_ms,
+                  std::string now_iso);
+  void on_response(Http1Message message, std::int64_t now_ms);
+  std::vector<HttpExchange> take_exchanges();
+  std::size_t pending_requests() const { return pending_.size(); }
+  void clear();
+
+ private:
+  struct Pending {
+    Http1Message message;
+    std::int64_t started_ms = 0;
+    std::string started_at;
+  };
+  std::deque<Pending> pending_;
+  std::vector<HttpExchange> exchanges_;
+};
+
+// Builds the plain-http capture draft for a paired exchange.
+CaptureDraft build_http_capture_draft(const Http1Message& request,
+                                      const Http1Message& response,
+                                      const std::string& session_id,
+                                      const std::string& fallback_host,
+                                      std::int64_t started_ms,
+                                      std::int64_t duration_ms,
+                                      const std::string& started_at);
 
 }  // namespace uvscope

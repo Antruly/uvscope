@@ -5618,6 +5618,100 @@ int Application::self_check() {
           "malformed TLS ClientHello fails safely");
   }
 
+  // Forwarding sniff helpers: prefix classification, FIFO HTTP exchange pairs
+  // and capture draft/export formatting.
+  {
+    check(classify_forward_prefix("") == ForwardProtocol::NeedMore &&
+              classify_forward_prefix(std::string("\x16\x03\x01", 3)) ==
+                  ForwardProtocol::Tls &&
+              classify_forward_prefix("GET ") == ForwardProtocol::Http &&
+              classify_forward_prefix("GE") == ForwardProtocol::NeedMore &&
+              classify_forward_prefix(std::string("\x00\x01", 2)) ==
+                  ForwardProtocol::Other,
+          "forward prefix classifier separates TLS, HTTP and binary streams");
+    Http1ExchangeTracker tracker;
+    Http1Parser req_parser(true);
+    Http1Parser resp_parser(false);
+    const std::string req1 = "GET /ok HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    const std::string req2 = "POST /data HTTP/1.1\r\nHost: example.com:8080\r\n"
+                             "Content-Length: 5\r\n\r\nhello";
+    req_parser.feed(req1.data(), req1.size());
+    req_parser.feed(req2.data(), req2.size());
+    for (auto& message : req_parser.take_messages()) {
+      tracker.on_request(std::move(message), 1000, "2026-01-01T00:00:00Z");
+    }
+    const std::string resp1 = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n"
+                              "Content-Length: 2\r\n\r\nok";
+    const std::string resp2 = "HTTP/1.1 201 Created\r\nContent-Type: application/octet-stream\r\n"
+                              "Content-Length: 5\r\n\r\nworld";
+    resp_parser.feed(resp1.data(), resp1.size());
+    resp_parser.feed(resp2.data(), resp2.size());
+    for (auto& message : resp_parser.take_messages()) {
+      tracker.on_response(std::move(message), 1042);
+    }
+    auto exchanges = tracker.take_exchanges();
+    check(exchanges.size() == 2 && tracker.pending_requests() == 0 &&
+              exchanges[0].request.target == "/ok" && exchanges[0].response.status == 200 &&
+              exchanges[1].request.target == "/data" && exchanges[1].response.status == 201 &&
+              exchanges[1].duration_ms == 42,
+          "HTTP exchange tracker pairs pipelined keep-alive responses in FIFO order");
+    if (exchanges.size() == 2) {
+      const auto first_draft = build_http_capture_draft(
+          exchanges[0].request, exchanges[0].response, "sess-1", "127.0.0.1",
+          exchanges[0].started_ms, exchanges[0].duration_ms, exchanges[0].started_at);
+      check(first_draft.category == "plain-http" &&
+                first_draft.summary == "GET http://example.com/ok" &&
+                first_draft.fields.value("url", std::string()) ==
+                    "http://example.com/ok" &&
+                first_draft.fields.value("path", std::string()) == "/ok" &&
+                first_draft.fields.value("status", 0) == 200 &&
+                first_draft.fields.value("contentType", std::string()) == "text/plain" &&
+                first_draft.response_body == "ok",
+            "HTTP capture draft carries request/response fields and body");
+      const auto second_draft = build_http_capture_draft(
+          exchanges[1].request, exchanges[1].response, "sess-1", "127.0.0.1",
+          exchanges[1].started_ms, exchanges[1].duration_ms, exchanges[1].started_at);
+      check(second_draft.fields.value("host", std::string()) == "example.com:8080" &&
+                second_draft.summary == "POST http://example.com:8080/data" &&
+                second_draft.request_body == "hello",
+            "HTTP capture draft keeps the request Host header including its port");
+      CaptureStore exportable;
+      check(exportable.add_http(first_draft), "HTTP draft inserts into the capture store");
+      const auto listed = exportable.list("plain-http", "example.com", 10, 0);
+      const std::string capture_id =
+          listed["captures"].is_array() && !listed["captures"].empty()
+              ? listed["captures"][0].value("id", std::string())
+              : std::string();
+      nlohmann::json detail;
+      check(!capture_id.empty() && exportable.get(capture_id, &detail),
+            "HTTP capture detail can be fetched by id");
+      CaptureExport json_export;
+      CaptureExport text_export;
+      check(capture_export_data(detail, "json", &json_export) &&
+                json_export.filename.rfind("uvscope-capture-plain-http-", 0) == 0 &&
+                json_export.filename.size() > 5 &&
+                json_export.filename.substr(json_export.filename.size() - 5) == ".json" &&
+                json_export.content_type.find("application/json") != std::string::npos &&
+                nlohmann::json::parse(json_export.body, nullptr, false).is_object(),
+            "capture export builds a JSON attachment");
+      check(capture_export_data(detail, "text", &text_export) &&
+                text_export.filename.size() > 4 &&
+                text_export.filename.substr(text_export.filename.size() - 4) == ".txt" &&
+                text_export.body.find("GET http://example.com/ok") != std::string::npos,
+            "capture export builds a text attachment");
+      CaptureExport bad_export;
+      check(!capture_export_data(detail, "xml", &bad_export),
+            "capture export rejects unknown formats");
+    }
+    Http1ExchangeTracker discarded;
+    Http1Message orphan_response;
+    orphan_response.status = 200;
+    orphan_response.total_bytes = 12;
+    discarded.on_response(std::move(orphan_response), 2000);
+    check(discarded.take_exchanges().empty(),
+          "HTTP exchange tracker discards responses without a request");
+  }
+
   const auto temp = std::filesystem::temp_directory_path() / ("uvscope-selfcheck-" + random_hex(6));
   std::string error;
   check(ensure_directory(temp, &error), "temporary data directory created");

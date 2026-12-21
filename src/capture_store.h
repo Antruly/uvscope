@@ -40,6 +40,14 @@ struct CaptureDraft {
   bool truncated = false;
 };
 
+// Export form used by the capture download endpoint and the isolated IPC path.
+struct CaptureExport {
+  std::string body;
+  std::string content_type;
+  std::string filename;
+  std::string error;
+};
+
 // Per-listener in-memory capture cache. Entries are evicted oldest-first when
 // the serialized byte total exceeds the configured limit or the entry count
 // exceeds the hard cap. The same serialized size is reported by the API.
@@ -116,5 +124,10 @@ class TrafficLog {
   std::size_t total_bytes_ = 0;
   std::uint64_t next_seq_ = 1;
 };
+
+// `format` is "json" (default) or "text". Builds the download body, content
+// type and attachment filename for one capture object.
+bool capture_export_data(const nlohmann::json& capture, const std::string& format,
+                         CaptureExport* out);
 
 }  // namespace uvscope

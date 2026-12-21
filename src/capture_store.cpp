@@ -392,6 +392,41 @@ std::string CaptureStore::to_text(const nlohmann::json& capture) {
   return out;
 }
 
+bool capture_export_data(const nlohmann::json& capture, const std::string& format,
+                         CaptureExport* out) {
+  if (out == nullptr) return false;
+  *out = CaptureExport();
+  const std::string fmt = lower(trim(format.empty() ? std::string("json") : format));
+  if (fmt != "json" && fmt != "text") {
+    out->error = "unsupported capture export format";
+    return false;
+  }
+  auto safe_part = [](const std::string& value) {
+    std::string result;
+    for (unsigned char c : value) {
+      if (std::isalnum(c) || c == '-' || c == '_' || c == '.') {
+        result.push_back(static_cast<char>(c));
+      } else {
+        result.push_back('_');
+      }
+    }
+    return result;
+  };
+  const std::string category = capture.value("category", std::string("capture"));
+  const std::string id = capture.value("id", std::string());
+  if (fmt == "text") {
+    out->body = CaptureStore::to_text(capture);
+    out->content_type = "text/plain; charset=utf-8";
+    out->filename = "uvscope-capture-" + safe_part(category) + "-" + safe_part(id) + ".txt";
+    return true;
+  }
+  out->body = capture.dump(2);
+  out->body.push_back('\n');
+  out->content_type = "application/json; charset=utf-8";
+  out->filename = "uvscope-capture-" + safe_part(category) + "-" + safe_part(id) + ".json";
+  return true;
+}
+
 TrafficLog::TrafficLog() = default;
 
 std::uint64_t TrafficLog::add(const std::string& session_id, const std::string& direction,

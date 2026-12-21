@@ -103,6 +103,139 @@ bool looks_like_http_method_prefix(const std::string& bytes) {
   return false;
 }
 
+HttpPrefix classify_http_method_prefix(const std::string& bytes) {
+  static const char* kMethods[] = {"GET ", "POST ", "PUT ", "DELETE ", "HEAD ",
+                                   "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "};
+  if (bytes.empty()) return HttpPrefix::NeedMore;
+  bool possible = false;
+  for (const char* method : kMethods) {
+    const std::size_t n = std::strlen(method);
+    const std::size_t common = std::min(bytes.size(), n);
+    if (std::memcmp(bytes.data(), method, common) != 0) continue;
+    if (bytes.size() >= n) return HttpPrefix::Http;
+    possible = true;
+  }
+  return possible ? HttpPrefix::NeedMore : HttpPrefix::Other;
+}
+
+ForwardProtocol classify_forward_prefix(const std::string& bytes) {
+  if (bytes.empty()) return ForwardProtocol::NeedMore;
+  if (static_cast<unsigned char>(bytes[0]) == 0x16) return ForwardProtocol::Tls;
+  switch (classify_http_method_prefix(bytes)) {
+    case HttpPrefix::Http: return ForwardProtocol::Http;
+    case HttpPrefix::NeedMore: return ForwardProtocol::NeedMore;
+    case HttpPrefix::Other: break;
+  }
+  return ForwardProtocol::Other;
+}
+
+void Http1ExchangeTracker::on_request(Http1Message message, std::int64_t now_ms,
+                                      std::string now_iso) {
+  Pending pending;
+  pending.message = std::move(message);
+  pending.started_ms = now_ms;
+  pending.started_at = std::move(now_iso);
+  pending_.push_back(std::move(pending));
+}
+
+void Http1ExchangeTracker::on_response(Http1Message message, std::int64_t now_ms) {
+  // Interim 1xx responses (except the 101 upgrade) belong to the same request.
+  if (message.status >= 100 && message.status < 200 && message.status != 101) {
+    return;
+  }
+  if (pending_.empty()) return;  // response without an observed request
+  Pending pending = std::move(pending_.front());
+  pending_.pop_front();
+  HttpExchange exchange;
+  exchange.request = std::move(pending.message);
+  exchange.response = std::move(message);
+  exchange.started_ms = pending.started_ms;
+  exchange.duration_ms = std::max<std::int64_t>(0, now_ms - pending.started_ms);
+  exchange.started_at = std::move(pending.started_at);
+  exchanges_.push_back(std::move(exchange));
+}
+
+std::vector<HttpExchange> Http1ExchangeTracker::take_exchanges() {
+  std::vector<HttpExchange> out;
+  out.swap(exchanges_);
+  return out;
+}
+
+void Http1ExchangeTracker::clear() {
+  pending_.clear();
+  exchanges_.clear();
+}
+
+namespace {
+
+nlohmann::json headers_json(const std::vector<HttpHeader>& headers) {
+  nlohmann::json out = nlohmann::json::array();
+  for (const auto& header : headers) {
+    out.push_back({{"name", header.name}, {"value", header.value}});
+  }
+  return out;
+}
+
+}  // namespace
+
+CaptureDraft build_http_capture_draft(const Http1Message& request,
+                                      const Http1Message& response,
+                                      const std::string& session_id,
+                                      const std::string& fallback_host,
+                                      std::int64_t started_ms,
+                                      std::int64_t duration_ms,
+                                      const std::string& started_at) {
+  (void)started_ms;
+  std::string host = trim(header_value(request.headers, "host"));
+  if (host.empty()) host = fallback_host;
+  const std::string target = request.target;
+  std::string url;
+  std::string path;
+  if (target.rfind("http://", 0) == 0 || target.rfind("https://", 0) == 0) {
+    url = target;
+    const std::size_t scheme_end = target.find("://") + 3;
+    const std::size_t slash = target.find('/', scheme_end);
+    path = slash == std::string::npos ? std::string("/") : target.substr(slash);
+    if (trim(header_value(request.headers, "host")).empty()) {
+      const std::size_t authority_end = target.find('/', scheme_end);
+      host = target.substr(scheme_end, authority_end == std::string::npos
+                                           ? std::string::npos
+                                           : authority_end - scheme_end);
+    }
+  } else {
+    url = "http://" + host + target;
+    path = target;
+  }
+  const std::string content_type = trim(header_value(response.headers, "content-type"));
+  CaptureDraft draft;
+  draft.session_id = session_id;
+  draft.category = "plain-http";
+  draft.summary = request.method + " " + url;
+  draft.fields = {{"method", request.method},
+                  {"scheme", "http"},
+                  {"host", host},
+                  {"url", url},
+                  {"path", path},
+                  {"status", response.status},
+                  {"requestHeaders", headers_json(request.headers)},
+                  {"responseHeaders", headers_json(response.headers)},
+                  {"contentType", content_type},
+                  {"requestBytes", request.total_bytes},
+                  {"responseBytes", response.total_bytes},
+                  {"startedAt", started_at},
+                  {"durationMs", std::max<std::int64_t>(0, duration_ms)}};
+  draft.request_body = request.body;
+  draft.request_body_length = request.body_length;
+  draft.request_body_truncated = request.body_truncated ||
+                                 request.body_length > request.body.size();
+  draft.response_body = response.body;
+  draft.response_body_length = response.body_length;
+  draft.response_body_truncated = response.body_truncated ||
+                                  response.body_length > response.body.size();
+  draft.truncated = draft.request_body_truncated || draft.response_body_truncated;
+  return draft;
+}
+
 Http1Parser::Http1Parser(bool request_side) : request_side_(request_side) {}
 
 void Http1Parser::fail() {
