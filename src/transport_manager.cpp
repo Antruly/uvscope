@@ -1,6 +1,7 @@
 #include "transport_manager.h"
 
 #include "listener_child.h"
+#include "capture_store.h"
 
 #include <algorithm>
 #include <chrono>
@@ -156,6 +157,10 @@ struct TransportManager::Impl {
     uvcpp::uvcpp_tcp_server* tcp = nullptr;
     uv_udp_t* udp = nullptr;
     std::map<std::string, std::shared_ptr<Accepted>> sessions;
+    CaptureStore captures;
+    TrafficLog traffic;
+    std::uint64_t received_bytes = 0;
+    std::uint64_t sent_bytes = 0;
   };
 
   struct UdpContext {
@@ -202,6 +207,28 @@ struct TransportManager::Impl {
     commands.push_back(std::move(fn));
     if (wake != nullptr) wake->send();
     return true;
+  }
+
+  bool post_wait(std::function<void()> fn, int timeout_ms = 5000) {
+    struct Waiter {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool done = false;
+    };
+    auto waiter = std::make_shared<Waiter>();
+    if (!post([fn = std::move(fn), waiter]() mutable {
+          fn();
+          {
+            std::lock_guard<std::mutex> lock(waiter->mutex);
+            waiter->done = true;
+          }
+          waiter->cv.notify_all();
+        })) {
+      return false;
+    }
+    std::unique_lock<std::mutex> lock(waiter->mutex);
+    return waiter->cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                               [&waiter] { return waiter->done; });
   }
 
   void drain() {
@@ -338,6 +365,18 @@ struct TransportManager::Impl {
             {"port", listener.config.port},
             {"autoStart", listener.config.auto_start},
             {"isolated", listener.config.isolated},
+            {"forwardHost", listener.config.forward_host},
+            {"forwardPort", listener.config.forward_port},
+            {"sniff", listener.config.sniff},
+            {"intercept", listener.config.intercept},
+            {"hasCertKey", !listener.config.cert_id.empty() ||
+                               listener.config.has_custom_cert},
+            {"cacheLimitBytes", listener.config.cache_limit_bytes},
+            {"captureCount", listener.captures.count()},
+            {"captureBytes", listener.captures.bytes()},
+            {"trafficNextSeq", listener.traffic.next_seq()},
+            {"receivedBytes", listener.received_bytes},
+            {"sentBytes", listener.sent_bytes},
             {"pid", 0},
             {"state", state_name(listener.state)},
             {"error", listener.error},
@@ -1451,21 +1490,20 @@ bool TransportManager::add_listener(const ListenerConfig& config,
     if (error) *error = start_error().empty() ? "transport manager is not running" : start_error();
     return false;
   }
-  if (config.id.empty() || (config.transport != "tcp" && config.transport != "udp") ||
-      config.host.empty() || config.port <= 0 || config.port > 65535) {
-    if (error) *error = "invalid listener";
-    return false;
-  }
+  ListenerConfig normalized = config;
+  normalize_listener_config(&normalized);
+  if (!validate_listener_config(normalized, error)) return false;
   std::lock_guard<std::mutex> lock(impl_->state_mutex);
-  auto existing = impl_->listener_locked(config.id);
+  auto existing = impl_->listener_locked(normalized.id);
   if (existing) {
     if ((existing->state == "listening" || existing->state == "starting") &&
-        (existing->config.transport != config.transport ||
-         existing->config.host != config.host || existing->config.port != config.port)) {
+        (existing->config.transport != normalized.transport ||
+         existing->config.host != normalized.host || existing->config.port != normalized.port)) {
       if (error) *error = "stop the listener before changing transport, host or port";
       return false;
     }
-    existing->config = config;
+    existing->config = normalized;
+    existing->captures.set_limit(normalized.cache_limit_bytes);
     return true;
   }
   if (impl_->listeners.size() >= 32) {
@@ -1473,8 +1511,9 @@ bool TransportManager::add_listener(const ListenerConfig& config,
     return false;
   }
   auto listener = std::make_shared<Impl::Listener>();
-  listener->config = config;
-  impl_->listeners[config.id] = listener;
+  listener->config = normalized;
+  listener->captures.set_limit(normalized.cache_limit_bytes);
+  impl_->listeners[normalized.id] = listener;
   return true;
 }
 
@@ -1498,6 +1537,21 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
     if (!listener) {
       if (error) *error = "listener not found";
       return false;
+    }
+    const auto fail_start = [&](const std::string& message) {
+      listener->state = "error";
+      listener->error = message;
+      listener->stopped_at = now_iso8601();
+      impl_->listener_event_locked(*listener, {{"type", "error"}, {"error", message}});
+      if (error) *error = message;
+      return false;
+    };
+    if (!listener->config.intercept.empty()) {
+      return fail_start("intercept mode not implemented yet");
+    }
+    std::string validation_error;
+    if (!validate_listener_config(listener->config, &validation_error)) {
+      return fail_start(validation_error);
     }
     if (listener->config.isolated) {
       if (listener->child && listener->child->running()) return true;
@@ -1554,7 +1608,7 @@ bool TransportManager::stop_listener(const std::string& id, std::string* error) 
     listener->stopped_at = now_iso8601();
     return true;
   }
-  if (!impl_->post([this, id] { impl_->stop_listener_loop(id); })) {
+  if (!impl_->post_wait([this, id] { impl_->stop_listener_loop(id); })) {
     if (error) *error = "transport manager is stopping";
     return false;
   }
@@ -1580,7 +1634,7 @@ bool TransportManager::remove_listener(const std::string& id, std::string* error
     impl_->listeners.erase(id);
     return true;
   }
-  if (!impl_->post([this, id] {
+  if (!impl_->post_wait([this, id] {
         impl_->stop_listener_loop(id);
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
         impl_->listeners.erase(id);

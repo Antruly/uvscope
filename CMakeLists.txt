@@ -145,7 +145,7 @@ endif()
 # libuvcpp was built against; it is also the event loop shared by the daemon.
 find_library(UVSCOPE_LIBUV_LIBRARY
   NAMES uv libuv
-  HINTS ${CMAKE_PREFIX_PATH}/lib /opt/homebrew/lib /usr/local/lib
+  HINTS ${UVCPP_LIBRARY_DIR} ${CMAKE_PREFIX_PATH}/lib /opt/homebrew/lib /usr/local/lib
   DOC "libuv runtime library")
 if(NOT UVSCOPE_LIBUV_LIBRARY)
   message(FATAL_ERROR "libuv library was not found; install libuv development files")

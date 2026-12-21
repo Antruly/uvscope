@@ -34,6 +34,7 @@
 #include "firewall.h"
 #include "http_probe.h"
 #include "ipc.h"
+#include "listener_child.h"
 #include "net_probe.h"
 #include "protocol_sniff.h"
 #include "proxy_child.h"
@@ -104,6 +105,35 @@ int int_field(const nlohmann::json& body, const char* key, int fallback) {
 bool bool_field(const nlohmann::json& body, const char* key, bool fallback) {
   if (!body.contains(key) || !body[key].is_boolean()) return fallback;
   return body[key].get<bool>();
+}
+
+void parse_listener_fields(const nlohmann::json& body, ListenerConfig* config) {
+  config->name = string_field(body, "name");
+  config->host = string_field(body, "host", "127.0.0.1");
+  config->port = int_field(body, "port", 0);
+  config->auto_start = bool_field(body, "autoStart", false);
+  config->isolated = bool_field(body, "isolated", false);
+  config->forward_host = string_field(body, "forwardHost");
+  config->forward_port = int_field(body, "forwardPort", 0);
+  config->sniff = bool_field(body, "sniff", false);
+  config->intercept = string_field(body, "intercept");
+  config->cert_id = string_field(body, "certId");
+  config->cert_pem = string_field(body, "certPem");
+  config->key_pem = string_field(body, "keyPem");
+  config->has_custom_cert = !config->cert_pem.empty() || !config->key_pem.empty();
+  config->cache_limit_bytes =
+      body.contains("cacheLimitBytes")
+          ? int_field(body, "cacheLimitBytes", 4 * 1024 * 1024)
+          : 4 * 1024 * 1024;
+}
+
+bool supervisor_desired(Supervisor* supervisor, const std::string& id, bool fallback) {
+  if (supervisor == nullptr) return fallback;
+  const auto snapshot = supervisor->snapshot();
+  for (const auto& item : snapshot.value("services", nlohmann::json::array())) {
+    if (item.value("id", std::string()) == id) return item.value("desired", fallback);
+  }
+  return fallback;
 }
 
 bool safe_preview_base(const std::string& value) {
@@ -1772,18 +1802,24 @@ void Application::register_debug_routes() {
     ListenerConfig config;
     config.id = make_id();
     config.transport = lower(string_field(*body, "transport", "tcp"));
-    config.name = string_field(*body, "name");
-    config.host = string_field(*body, "host", "127.0.0.1");
-    config.port = int_field(*body, "port", 0);
-    config.auto_start = bool_field(*body, "autoStart", false);
-    config.isolated = bool_field(*body, "isolated", false);
+    parse_listener_fields(*body, &config);
     config.created_at = now_iso8601();
     if ((config.transport != "tcp" && config.transport != "udp") ||
         config.host.empty() || config.port <= 0 || config.port > 65535) {
       send_error(resp, 400, "transport, host and port are required", "bad_request");
       return;
     }
+    normalize_listener_config(&config);
     std::string error;
+    if (!validate_listener_config(config, &error)) {
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!config.cert_id.empty() &&
+        (!certificates_ || !certificates_->exists(config.cert_id))) {
+      send_error(resp, 400, "certificate not found", "invalid_certificate");
+      return;
+    }
     if (!transport_->add_listener(config, &error)) {
       send_error(resp, 400, error, "listener_failed");
       return;
@@ -1806,6 +1842,124 @@ void Application::register_debug_routes() {
     send_json(resp, 200, {{"ok", true}, {"listener", config.id}});
   });
 
+  app_.patch("/api/transport/listeners/:id", [this](uvcpp::uvcpp_web_request& req,
+                                                    uvcpp::uvcpp_web_response& resp,
+                                                    uvcpp::uvcpp_web_next) {
+    const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+    if (!principal) return;
+    if (!transport_ || !transport_->available()) {
+      send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+      return;
+    }
+    const std::string* id = req.param("id");
+    if (!id) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto existing = store_.listener(*id);
+    if (!existing) {
+      send_error(resp, 404, "listener not found", "not_found");
+      return;
+    }
+    const auto body = parse_json(req, resp);
+    if (!body) return;
+    ListenerConfig config = *existing;
+    if (body->contains("name")) config.name = string_field(*body, "name");
+    if (body->contains("forwardHost")) config.forward_host = string_field(*body, "forwardHost");
+    if (body->contains("forwardPort")) config.forward_port = int_field(*body, "forwardPort", 0);
+    if (body->contains("sniff")) config.sniff = bool_field(*body, "sniff", config.sniff);
+    if (body->contains("intercept")) config.intercept = string_field(*body, "intercept");
+    if (body->contains("cacheLimitBytes")) {
+      config.cache_limit_bytes = int_field(*body, "cacheLimitBytes", config.cache_limit_bytes);
+    }
+    if (body->contains("autoStart")) {
+      config.auto_start = bool_field(*body, "autoStart", config.auto_start);
+    }
+    if (body->contains("isolated")) {
+      config.isolated = bool_field(*body, "isolated", config.isolated);
+    }
+    const bool has_cert_fields =
+        body->contains("certId") || body->contains("certPem") || body->contains("keyPem");
+    if (has_cert_fields) {
+      const bool gives_pem = body->contains("certPem") || body->contains("keyPem");
+      if (gives_pem) {
+        if (!body->contains("certPem") || !body->contains("keyPem")) {
+          send_error(resp, 400, "certPem and keyPem must be provided together",
+                     "listener_failed");
+          return;
+        }
+        config.cert_pem = string_field(*body, "certPem");
+        config.key_pem = string_field(*body, "keyPem");
+        if (config.cert_pem.empty() && config.key_pem.empty()) {
+          config.has_custom_cert = false;
+        } else {
+          config.has_custom_cert = true;
+          if (!body->contains("certId")) config.cert_id.clear();
+        }
+      }
+      if (body->contains("certId")) {
+        config.cert_id = string_field(*body, "certId");
+        if (!config.cert_id.empty() && !gives_pem) {
+          config.cert_pem.clear();
+          config.key_pem.clear();
+          config.has_custom_cert = false;
+        }
+      }
+    }
+    normalize_listener_config(&config);
+    std::string error;
+    if (!validate_listener_config(config, &error)) {
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!config.cert_id.empty() &&
+        (!certificates_ || !certificates_->exists(config.cert_id))) {
+      send_error(resp, 400, "certificate not found", "invalid_certificate");
+      return;
+    }
+    const bool was_running = transport_->listener_running(*id);
+    const bool desired_old = supervisor_desired(supervisor_.get(), *id, was_running);
+    const bool should_run = was_running || desired_old;
+    if (supervisor_ && was_running) supervisor_->set_desired(*id, false);
+    if (was_running) {
+      if (!transport_->stop_listener(*id, &error)) {
+        if (supervisor_) supervise_listener(*existing, desired_old);
+        send_error(resp, 400, error, "listener_failed");
+        return;
+      }
+    }
+    if (!transport_->add_listener(config, &error)) {
+      if (was_running) {
+        transport_->add_listener(*existing, nullptr);
+        transport_->start_listener(*id, nullptr);
+      }
+      if (supervisor_) supervise_listener(*existing, desired_old);
+      send_error(resp, 400, error, "listener_failed");
+      return;
+    }
+    if (!store_.save_listener(config, &error)) {
+      transport_->add_listener(*existing, nullptr);
+      if (was_running) transport_->start_listener(*id, nullptr);
+      if (supervisor_) supervise_listener(*existing, desired_old);
+      send_error(resp, 500, error, "persist_failed");
+      return;
+    }
+    if (should_run) {
+      if (!transport_->start_listener(*id, &error)) {
+        // Roll back to the last working configuration when a running listener
+        // cannot be restarted with the requested fields.
+        transport_->stop_listener(*id, nullptr);
+        transport_->add_listener(*existing, nullptr);
+        store_.save_listener(*existing, nullptr);
+        if (was_running) transport_->start_listener(*id, nullptr);
+        if (supervisor_) supervise_listener(*existing, desired_old);
+        send_error(resp, 400, error, "listener_failed");
+        return;
+      }
+    }
+    if (supervisor_) supervise_listener(config, should_run);
+    send_json(resp, 200, {{"ok", true}, {"listener", *id}});
+  });
   app_.post("/api/transport/listeners/:id/start", [this](uvcpp::uvcpp_web_request& req,
                                                          uvcpp::uvcpp_web_response& resp,
                                                          uvcpp::uvcpp_web_next) {
@@ -5233,6 +5387,53 @@ int Application::self_check() {
     routing_error.clear();
     check(!routing_config_from_json(unknown, all, &rejected, &routing_error),
           "a rule with an unknown group is rejected");
+  }
+
+  // Listener config JSON round-trip and validation of the new fields.
+  {
+    ListenerConfig cfg;
+    cfg.id = make_id();
+    cfg.transport = "tcp";
+    cfg.name = "roundtrip";
+    cfg.host = "127.0.0.1";
+    cfg.port = 19000;
+    cfg.forward_host = "127.0.0.1";
+    cfg.forward_port = 19001;
+    cfg.sniff = true;
+    cfg.cert_id = std::string(24, 'a');
+    cfg.has_custom_cert = false;
+    cfg.cache_limit_bytes = 65536;
+    const auto encoded = listener_config_to_json(cfg);
+    ListenerConfig decoded;
+    std::string cfg_error;
+    check(listener_config_from_json(encoded, &decoded, &cfg_error) &&
+              decoded.forward_host == "127.0.0.1" && decoded.forward_port == 19001 &&
+              decoded.sniff && decoded.cert_id == cfg.cert_id &&
+              decoded.cache_limit_bytes == 65536 && !decoded.intercept.empty() == false,
+          "listener config JSON round-trips the new forwarding fields");
+    ListenerConfig bad = cfg;
+    bad.cache_limit_bytes = 1024;
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects cacheLimitBytes below the 64 KiB floor");
+    bad = cfg;
+    bad.forward_port = bad.port;
+    bad.forward_host = bad.host;
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects a self-loop forward target");
+    bad = cfg;
+    bad.transport = "udp";
+    bad.intercept = "https";
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects UDP interception");
+    bad = cfg;
+    bad.cert_pem = "pem";
+    bad.key_pem = "key";
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error),
+          "listener config rejects certId combined with custom PEM");
   }
 
   // Capture store invariants: FIFO byte-limit eviction and single-entry

@@ -113,7 +113,102 @@ std::vector<ProxyRule> proxy_rules_from_json(const std::string& text) {
   return rules;
 }
 
+nlohmann::json listener_storage_json(const ListenerConfig& item) {
+  return {{"id", item.id},
+          {"transport", item.transport},
+          {"name", item.name},
+          {"host", item.host},
+          {"port", item.port},
+          {"autoStart", item.auto_start},
+          {"isolated", item.isolated},
+          {"forwardHost", item.forward_host},
+          {"forwardPort", item.forward_port},
+          {"sniff", item.sniff},
+          {"intercept", item.intercept},
+          {"certId", item.cert_id},
+          {"hasCertKey", item.has_custom_cert},
+          {"cacheLimitBytes", item.cache_limit_bytes},
+          {"createdAt", item.created_at},
+          {"updatedAt", item.updated_at}};
+}
+
+bool write_private_pem(const std::filesystem::path& path, const std::string& data) {
+  if (!write_file(path, data)) return false;
+  std::error_code ec;
+  std::filesystem::permissions(
+      path,
+      std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+      std::filesystem::perm_options::replace, ec);
+  return !ec;
+}
+
+std::filesystem::path listener_cert_dir(const std::filesystem::path& data_dir,
+                                        const std::string& id) {
+  return data_dir / "listeners" / id;
+}
+
 }  // namespace
+
+void normalize_listener_config(ListenerConfig* config) {
+  if (config == nullptr) return;
+  config->transport = lower(trim(config->transport));
+  config->host = trim(config->host);
+  config->forward_host = trim(config->forward_host);
+  if (config->forward_host.empty()) config->forward_port = 0;
+  config->intercept = lower(trim(config->intercept));
+  config->cert_id = trim(config->cert_id);
+  if (config->cache_limit_bytes == 0) config->cache_limit_bytes = 4 * 1024 * 1024;
+}
+
+bool validate_listener_config(const ListenerConfig& config, std::string* error) {
+  if (config.id.empty() || (config.transport != "tcp" && config.transport != "udp") ||
+      config.host.empty() || config.port <= 0 || config.port > 65535) {
+    if (error) *error = "invalid listener";
+    return false;
+  }
+  if (!config.forward_host.empty()) {
+    if (config.forward_port <= 0 || config.forward_port > 65535) {
+      if (error) *error = "forwardPort must be between 1 and 65535";
+      return false;
+    }
+    if (lower(config.forward_host) == lower(config.host) &&
+        config.forward_port == config.port) {
+      if (error) *error = "forward target must not loop back to the listener";
+      return false;
+    }
+  } else if (config.forward_port != 0) {
+    if (error) *error = "forwardPort requires forwardHost";
+    return false;
+  }
+  if (config.intercept != "" && config.intercept != "https" &&
+      config.intercept != "mysql-tls") {
+    if (error) *error = "intercept must be empty, https or mysql-tls";
+    return false;
+  }
+  if (!config.intercept.empty() && config.transport != "tcp") {
+    if (error) *error = "intercept requires transport \"tcp\"";
+    return false;
+  }
+  if (config.cache_limit_bytes < 64 * 1024 ||
+      config.cache_limit_bytes > 512 * 1024 * 1024) {
+    if (error) *error = "cacheLimitBytes must be between 65536 and 536870912";
+    return false;
+  }
+  const bool has_pem = !config.cert_pem.empty() || !config.key_pem.empty();
+  if (!config.cert_id.empty() && has_pem) {
+    if (error) *error = "certId and certPem/keyPem are mutually exclusive";
+    return false;
+  }
+  if (!config.cert_id.empty() && config.has_custom_cert) {
+    if (error) *error = "certId and custom certificate material are mutually exclusive";
+    return false;
+  }
+  if (!config.cert_pem.empty() != !config.key_pem.empty()) {
+    if (error) *error = "certPem and keyPem must be provided together";
+    return false;
+  }
+  return true;
+}
 
 Store::~Store() { close(); }
 
@@ -1135,11 +1230,34 @@ std::vector<ListenerConfig> Store::listeners() const {
     listener.port = item.value("port", 0);
     listener.auto_start = item.value("autoStart", false);
     listener.isolated = item.value("isolated", false);
+    listener.forward_host = item.value("forwardHost", std::string());
+    listener.forward_port = item.value("forwardPort", 0);
+    listener.sniff = item.value("sniff", false);
+    listener.intercept = item.value("intercept", std::string());
+    listener.cert_id = item.value("certId", std::string());
+    listener.has_custom_cert =
+        item.value("hasCertKey", false) && listener.cert_id.empty();
+    listener.cache_limit_bytes =
+        item.value("cacheLimitBytes", 4 * 1024 * 1024);
+    if (listener.cache_limit_bytes < 64 * 1024 ||
+        listener.cache_limit_bytes > 512 * 1024 * 1024) {
+      listener.cache_limit_bytes = 4 * 1024 * 1024;
+    }
     listener.created_at = item.value("createdAt", std::string());
     listener.updated_at = item.value("updatedAt", std::string());
     if (listener.id.empty() || (listener.transport != "tcp" && listener.transport != "udp") ||
         listener.port <= 0 || listener.port > 65535) {
       continue;
+    }
+    normalize_listener_config(&listener);
+    if (listener.has_custom_cert && database_path_.has_parent_path()) {
+      const auto dir = listener_cert_dir(database_path_.parent_path(), listener.id);
+      const std::string cert = read_file(dir / "cert.pem");
+      const std::string key = read_file(dir / "key.pem");
+      if (!cert.empty() && !key.empty()) {
+        listener.cert_pem = cert;
+        listener.key_pem = key;
+      }
     }
     out.push_back(std::move(listener));
   }
@@ -1154,16 +1272,40 @@ std::optional<ListenerConfig> Store::listener(const std::string& id) const {
 }
 
 bool Store::save_listener(const ListenerConfig& listener, std::string* error) {
-  if (listener.id.empty() || (listener.transport != "tcp" && listener.transport != "udp") ||
-      listener.host.empty() || listener.port <= 0 || listener.port > 65535) {
-    if (error) *error = "invalid listener";
-    return false;
+  ListenerConfig normalized = listener;
+  normalize_listener_config(&normalized);
+  if (!validate_listener_config(normalized, error)) return false;
+
+  const bool has_pem = !normalized.cert_pem.empty() || !normalized.key_pem.empty();
+  if (has_pem) {
+    if (normalized.cert_id.empty()) normalized.has_custom_cert = true;
+    if (database_path_.has_parent_path()) {
+      const auto dir = listener_cert_dir(database_path_.parent_path(), normalized.id);
+      std::string dir_error;
+      if (!ensure_directory(dir, &dir_error)) {
+        if (error) *error = "cannot create listener certificate directory: " + dir_error;
+        return false;
+      }
+      if (!write_private_pem(dir / "cert.pem", normalized.cert_pem) ||
+          !write_private_pem(dir / "key.pem", normalized.key_pem)) {
+        if (error) *error = "cannot store listener certificate material";
+        return false;
+      }
+    }
+  } else if (!normalized.has_custom_cert && database_path_.has_parent_path()) {
+    std::error_code ec;
+    const auto dir = listener_cert_dir(database_path_.parent_path(), normalized.id);
+    std::filesystem::remove(dir / "cert.pem", ec);
+    std::filesystem::remove(dir / "key.pem", ec);
   }
+
   auto list = listeners();
   bool found = false;
   for (auto& item : list) {
-    if (item.id == listener.id) {
-      item = listener;
+    if (item.id == normalized.id) {
+      const std::string created = item.created_at;
+      item = normalized;
+      if (item.created_at.empty()) item.created_at = created;
       if (item.created_at.empty()) item.created_at = now_iso8601();
       item.updated_at = now_iso8601();
       found = true;
@@ -1171,23 +1313,12 @@ bool Store::save_listener(const ListenerConfig& listener, std::string* error) {
     }
   }
   if (!found) {
-    ListenerConfig copy = listener;
-    if (copy.created_at.empty()) copy.created_at = now_iso8601();
-    copy.updated_at = now_iso8601();
-    list.push_back(std::move(copy));
+    if (normalized.created_at.empty()) normalized.created_at = now_iso8601();
+    normalized.updated_at = now_iso8601();
+    list.push_back(std::move(normalized));
   }
   nlohmann::json out = nlohmann::json::array();
-  for (const auto& item : list) {
-    out.push_back({{"id", item.id},
-                   {"transport", item.transport},
-                   {"name", item.name},
-                   {"host", item.host},
-                   {"port", item.port},
-                   {"autoStart", item.auto_start},
-                   {"isolated", item.isolated},
-                   {"createdAt", item.created_at},
-                   {"updatedAt", item.updated_at}});
-  }
+  for (const auto& item : list) out.push_back(listener_storage_json(item));
   return set_setting("transport.listeners", out.dump(), error);
 }
 
@@ -1202,20 +1333,14 @@ bool Store::delete_listener(const std::string& id, std::string* error) {
     return false;
   }
   nlohmann::json out = nlohmann::json::array();
-  for (const auto& item : list) {
-    out.push_back({{"id", item.id},
-                   {"transport", item.transport},
-                   {"name", item.name},
-                   {"host", item.host},
-                   {"port", item.port},
-                   {"autoStart", item.auto_start},
-                   {"isolated", item.isolated},
-                   {"createdAt", item.created_at},
-                   {"updatedAt", item.updated_at}});
+  for (const auto& item : list) out.push_back(listener_storage_json(item));
+  const bool saved = set_setting("transport.listeners", out.dump(), error);
+  if (saved && database_path_.has_parent_path()) {
+    std::error_code ec;
+    std::filesystem::remove_all(listener_cert_dir(database_path_.parent_path(), id), ec);
   }
-  return set_setting("transport.listeners", out.dump(), error);
+  return saved;
 }
-
 
 static TerminalCommand row_to_terminal_command(const uvcpp::uvcpp_db_row& row) {
   TerminalCommand command;

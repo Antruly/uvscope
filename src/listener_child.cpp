@@ -23,13 +23,25 @@
 namespace uvscope {
 
 nlohmann::json listener_config_to_json(const ListenerConfig& config) {
-  return {{"id", config.id},
-          {"transport", config.transport},
-          {"name", config.name},
-          {"host", config.host},
-          {"port", config.port},
-          {"autoStart", config.auto_start},
-          {"isolated", config.isolated}};
+  nlohmann::json out = {{"id", config.id},
+                        {"transport", config.transport},
+                        {"name", config.name},
+                        {"host", config.host},
+                        {"port", config.port},
+                        {"autoStart", config.auto_start},
+                        {"isolated", config.isolated},
+                        {"forwardHost", config.forward_host},
+                        {"forwardPort", config.forward_port},
+                        {"sniff", config.sniff},
+                        {"intercept", config.intercept},
+                        {"certId", config.cert_id},
+                        {"hasCertKey", config.has_custom_cert},
+                        {"cacheLimitBytes", config.cache_limit_bytes}};
+  // Private key material is only sent over the local IPC channel so an
+  // isolated child can load it; snapshots and HTTP responses never include it.
+  if (!config.cert_pem.empty()) out["certPem"] = config.cert_pem;
+  if (!config.key_pem.empty()) out["keyPem"] = config.key_pem;
+  return out;
 }
 
 bool listener_config_from_json(const nlohmann::json& value, ListenerConfig* config,
@@ -46,12 +58,22 @@ bool listener_config_from_json(const nlohmann::json& value, ListenerConfig* conf
   parsed.port = value.value("port", 0);
   parsed.auto_start = value.value("autoStart", false);
   parsed.isolated = false;
-  if (parsed.id.empty() ||
-      (parsed.transport != "tcp" && parsed.transport != "udp") ||
-      parsed.host.empty() || parsed.port <= 0 || parsed.port > 65535) {
-    if (error) *error = "invalid listener config";
-    return false;
+  parsed.forward_host = value.value("forwardHost", std::string());
+  parsed.forward_port = value.value("forwardPort", 0);
+  parsed.sniff = value.value("sniff", false);
+  parsed.intercept = value.value("intercept", std::string());
+  parsed.cert_id = value.value("certId", std::string());
+  parsed.cert_pem = value.value("certPem", std::string());
+  parsed.key_pem = value.value("keyPem", std::string());
+  parsed.has_custom_cert =
+      value.value("hasCertKey", false) && parsed.cert_id.empty();
+  if (!parsed.cert_pem.empty() && !parsed.key_pem.empty()) {
+    parsed.has_custom_cert = true;
   }
+  parsed.cache_limit_bytes =
+      value.value("cacheLimitBytes", 4 * 1024 * 1024);
+  normalize_listener_config(&parsed);
+  if (!validate_listener_config(parsed, error)) return false;
   *config = std::move(parsed);
   return true;
 }
@@ -601,7 +623,17 @@ nlohmann::json ListenerChildService::snapshot() const {
   out["name"] = impl_->config.name;
   out["host"] = impl_->config.host;
   out["port"] = impl_->config.port;
+  out["autoStart"] = impl_->config.auto_start;
   out["isolated"] = true;
+  out["forwardHost"] = impl_->config.forward_host;
+  out["forwardPort"] = impl_->config.forward_port;
+  out["sniff"] = impl_->config.sniff;
+  out["intercept"] = impl_->config.intercept;
+  out["hasCertKey"] = !impl_->config.cert_id.empty() || impl_->config.has_custom_cert;
+  out["cacheLimitBytes"] = impl_->config.cache_limit_bytes;
+  if (!out.contains("captureCount")) out["captureCount"] = 0;
+  if (!out.contains("captureBytes")) out["captureBytes"] = 0;
+  if (!out.contains("trafficNextSeq")) out["trafficNextSeq"] = 0;
   out["pid"] = impl_->child_pid;
   out["running"] = impl_->is_running.load();
   if (!impl_->is_running.load()) {

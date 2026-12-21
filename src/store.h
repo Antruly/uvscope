@@ -76,9 +76,23 @@ struct ListenerConfig {
   int port = 0;
   bool auto_start = false;
   bool isolated = false;
+  std::string forward_host;
+  int forward_port = 0;
+  bool sniff = false;
+  std::string intercept;  // "" | "https" | "mysql-tls"
+  std::string cert_id;
+  // Custom PEM material is accepted on create/update and stored under
+  // <data>/listeners/<id>/ (0600). It is never returned by API responses.
+  std::string cert_pem;
+  std::string key_pem;
+  bool has_custom_cert = false;
+  int cache_limit_bytes = 4 * 1024 * 1024;
   std::string created_at;
   std::string updated_at;
 };
+
+void normalize_listener_config(ListenerConfig* config);
+bool validate_listener_config(const ListenerConfig& config, std::string* error);
 
 struct TerminalCommand {
   std::int64_t id = 0;
