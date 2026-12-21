@@ -63,7 +63,8 @@ Each module must be enabled in Settings and the role must have `debug`.
 | POST | `/api/tcp/sessions/:id/send` | `{payload, encoding}` → queue a write |
 | DELETE | `/api/tcp/sessions/:id` | Close a session |
 | GET | `/api/transport/listeners` | List configured TCP/UDP listeners and runtime state |
-| POST | `/api/transport/listeners` | `{transport, name, host, port, autoStart, start}` |
+| POST | `/api/transport/listeners` | `{transport, name, host, port, autoStart, isolated, forwardHost, forwardPort, sniff, intercept, cacheLimitBytes, certId, certPem, keyPem, start}` |
+| PATCH | `/api/transport/listeners/:id` | Update `name`, `forwardHost`, `forwardPort`, `sniff`, `intercept`, `cacheLimitBytes`, `autoStart`, `isolated` or cert fields; restarts a running listener |
 | GET | `/api/transport/listeners/:id` | One listener snapshot |
 | POST | `/api/transport/listeners/:id/start` | Start a listener |
 | POST | `/api/transport/listeners/:id/stop` | Stop a listener |
@@ -71,8 +72,14 @@ Each module must be enabled in Settings and the role must have `debug`.
 | GET | `/api/transport/listeners/:id/events?after=&limit=` | Listener event log |
 | GET | `/api/transport/listeners/:id/sessions` | Accepted TCP sessions |
 | GET | `/api/transport/listeners/:id/sessions/:sid/events?after=&limit=` | Accepted session event log |
-| POST | `/api/transport/listeners/:id/send` | TCP: `{sessionId, payload, encoding}`; UDP: `{peerHost, peerPort, payload, encoding}` |
+| POST | `/api/transport/listeners/:id/send` | TCP: `{sessionId, payload, encoding}`; UDP: `{peerHost, peerPort, payload, encoding}` (rejected for forwarding listeners) |
 | DELETE | `/api/transport/listeners/:id/sessions/:sid` | Close one accepted TCP session |
+| GET | `/api/transport/listeners/:id/traffic?after=&limit=` | Forwarded raw traffic events (`after` default 0, `limit` default 200, max 500) |
+| DELETE | `/api/transport/listeners/:id/traffic` | Clear the traffic ring |
+| GET | `/api/transport/listeners/:id/captures?category=&q=&limit=&offset=` | List captures newest-first (`limit` default 100, max 500; `offset` default 0) |
+| DELETE | `/api/transport/listeners/:id/captures` | Clear the capture cache |
+| GET | `/api/transport/listeners/:id/captures/:cid` | One capture with full headers and bodies |
+| GET | `/api/transport/listeners/:id/captures/:cid/export?format=json\|text` | Download one capture as attachment |
 | GET | `/api/socks5/servers` | List configured SOCKS5 servers and runtime state |
 | POST | `/api/socks5/servers` | `{name, host, port, username, password, autoStart, start, isolated}` |
 | GET | `/api/socks5/servers/:id` | One SOCKS5 server snapshot |
@@ -376,18 +383,102 @@ the ordered rule list and the default action. All of it is admin-only (`admin.se
 `POST /api/transport/listeners` binds a local port; `transport` is `tcp` or `udp`. TCP listeners
 produce accepted-session records with `peer`, `state`, byte counters and a per-session event log.
 UDP listeners produce `datagram` and `sent` events with `peer` and `payload`; replies use the
-numeric peer host/port from the datagram log.
+numeric peer host/port from the datagram log when direct send is enabled.
+
+New listener fields:
+
+- `forwardHost` / `forwardPort`: optional upstream target. Both are required together;
+  `forwardPort` must be 1–65535 and the target must not loop back to the listener's own
+  `host:port`. Hostnames, IPv4 and IPv6 are resolved asynchronously with `uv_getaddrinfo`.
+- `sniff` (default `false`): parse forwarded TCP streams for cleartext HTTP and TLS ClientHello
+  metadata. UDP listeners accept the flag but do not parse datagrams.
+- `intercept` (default `""`): `""`, `"https"` or `"mysql-tls"`. Only `""` is implemented in this
+  release: `POST .../start` (and `POST` with `start: true`) fails with
+  `intercept mode not implemented yet` while the listener stays in `error`. UDP interception is
+  rejected during validation.
+- `cacheLimitBytes`: capture cache byte budget, 65536–536870912 (default 4 MiB). Changing it via
+  `PATCH` updates the running in-process cache immediately and evicts oldest entries if needed.
+- `certId`, `certPem`, `keyPem`, `hasCertKey`: reserved for interception (stage 2/3). Custom PEM
+  pairs are stored under `<data>/listeners/<id>/` with mode 0600 and are never returned by the API;
+  `certId` and custom PEM are mutually exclusive.
+
+TCP forwarding: on accept the listener resolves and connects to the upstream asynchronously with a
+5-second timeout. DNS/connect failures or a refused connection record an `error` session event,
+close that client and leave the listener `listening`. Once connected, bytes are relayed full-duplex
+(`c2s` records `receivedBytes` plus session `recv` events, `s2c` records `sentBytes` plus session
+`send` events). Each direction uses one in-flight write and a bounded queue; queued bytes above
+1 MiB close the session with a buffer limit error. Either side's EOF tears down both sides.
+`POST .../send` is rejected with HTTP 400 and `listener is forwarding; direct send is disabled`.
+
+With `sniff: true` on a forwarding TCP listener:
+
+- A stream whose first byte is `0x16` is fed to the TLS ClientHello parser (fragmented reads are
+  reassembled). Once parsed, the listener and session logs receive a `tls-hello` event with
+  `sessionId`, `sni`, `alpn[]` and `version`; parsing for that connection then stops.
+- A stream starting with an HTTP method and space is parsed per direction with keep-alive,
+  Content-Length and chunked support. Requests and responses are paired FIFO (pipelining and
+  multiple requests per connection work). A pair becomes a `plain-http` capture when the response
+  completes, and an EOF-delimited response body is finalized on upstream EOF. Unpaired requests at
+  EOF are discarded. Capture `host` is the request `Host` header (including any port), or the
+  listener host when the header is missing; `url` is `http://<host><target>`. Parsing failures stop
+  sniffing that direction without affecting forwarding.
+- Other protocols (binary or unknown) are forwarded unchanged and produce no capture or TLS event.
+
+UDP forwarding: each client address gets its own upstream UDP socket (resolved asynchronously).
+Client datagrams are forwarded upstream and upstream replies return to the original client.
+Datagrams still emit `datagram` events on receipt and `sent` events when a reply is delivered;
+traffic is logged as `c2s`/`s2c` with the client `host:port` as `sessionId`, and listener
+`receivedBytes`/`sentBytes` are updated. Idle client mappings are removed after 60 seconds.
+`sniff` is ignored for UDP. The listener `POST .../send` endpoint is also disabled for forwarding
+UDP listeners because replies go to each client's upstream mapping.
+
+Traffic log (`GET .../traffic?after=&limit=`): returns `{ok, events[], firstSeq, nextSeq}`. Each
+event is `{seq, at, sessionId, direction, payload}` where `direction` is `c2s` or `s2c` and
+`payload` is the binary-safe payload object (up to a 16 KiB sample; `length` is the original byte
+count). The ring retains 2000 events / 4 MiB per listener. `DELETE .../traffic` returns `{ok:true}`.
+
+Capture API:
+
+- `GET .../captures?category=&q=&limit=&offset=` returns
+  `{ok, captures[], total, totalBytes, limitBytes, categories, firstSeq, nextSeq}`. Captures are
+  ordered newest-first by `seq`; `total` is the number of matching entries before pagination and
+  `captures` omits request/response headers and bodies. `firstSeq` is the oldest retained entry
+  sequence (0 when empty); `nextSeq` is the newest assigned sequence (0 when empty or cleared). `q` is a case-insensitive substring search
+  over summary, URL, host, path, method, headers and bodies. `category` must be empty or one of
+  `https`, `mysql-tls`, `plain-http`, `plain-mysql`; any other value returns HTTP 400
+  `unknown capture category`. `categories` always reports all four counters. Entries are evicted
+  oldest-first when serialized bytes exceed `cacheLimitBytes` or entries exceed 5000.
+- `GET .../captures/:cid` returns `{ok, capture}` with full details; an unknown capture or listener
+  returns HTTP 404 `capture not found` / `not_found`.
+- `GET .../captures/:cid/export` returns an attachment with
+  `Content-Disposition: attachment; filename="uvscope-capture-<category>-<id>.json"` (or `.txt`
+  with `?format=text`). `format` defaults to `json`; JSON uses
+  `application/json; charset=utf-8` (pretty-printed capture object) and `text` uses
+  `text/plain; charset=utf-8` (plain text rendering). Unknown formats return HTTP 400.
+- `DELETE .../captures` clears the cache and returns `{ok:true}`.
+
+Capture cache lifecycle: `PATCH` restarts a running listener but keeps the in-process capture cache
+and traffic ring; `cacheLimitBytes` is applied and may immediately evict entries. For an
+`isolated: true` listener the cache lives in the child process, so switching isolation or a child
+restart starts with an empty cache. The traffic and capture endpoints, including export and clear,
+are proxied over IPC for isolated listeners; if an isolated listener is stopped they return empty
+results (or 404 for a single capture).
 
 `isolated: true` runs the listener in a `--listener-child` process. Its snapshot includes
-`isolated` and `pid`, and session send / close / event reads are proxied over IPC. The
-desired-state supervisor restarts a crashed child with a new `pid`; `POST .../stop` clears the
-desired state and `POST .../start` re-arms it. Deleting the listener unregisters it first, then
-stops and reaps the child.
+`isolated` and `pid`, and session send / close / event reads, traffic, captures and export are
+proxied over IPC. The desired-state supervisor restarts a crashed child with a new `pid`;
+`POST .../stop` clears the desired state and `POST .../start` re-arms it. Deleting the listener
+unregisters it first, then stops and reaps the child.
 
 Listener states are `stopped`, `starting`, `listening`, `stopping` and `error`. A listener error
 keeps the config; fix the port and start it again. Listener configs are stored in SQLite settings
 and auto-started when `autoStart` is true. Limits mirror the TCP session limits; accepted sessions
 are retained up to 128 per listener.
+
+`PATCH /api/transport/listeners/:id` validates the merged configuration, stops a running listener,
+applies the new settings, persists them and restarts it when it was running or desired by the
+supervisor. Changing `isolated` stops the old runtime (child or in-process) and starts the new one.
+`transport`, `host` and `port` cannot be changed while a listener is running.
 
 ### Managed certificates
 

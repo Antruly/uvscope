@@ -749,6 +749,23 @@ def wait_listener(listener_id, state="listening", timeout=5):
     return False
 
 
+def pick_port():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
+def wait_until(predicate, timeout=5.0, interval=0.05):
+    end = time.time() + timeout
+    while time.time() < end:
+        if predicate():
+            return True
+        time.sleep(interval)
+    return False
+
+
 status, created = call("POST", "/api/transport/listeners", {
     "transport": "tcp", "name": "smoke-tcp", "host": "127.0.0.1",
     "port": int(os.environ["TCP_LISTEN_PORT"]), "start": True,
@@ -820,6 +837,640 @@ if udp_listener:
     udp.close()
     status, deleted = call("DELETE", f"/api/transport/listeners/{udp_listener}")
     check(status == 200 and deleted.get("ok") is True, f"UDP listener delete failed: {deleted}")
+
+# ---------------------------------------------------------------------------
+# Port forwarding, traffic ring, capture store and sniffing.
+# ---------------------------------------------------------------------------
+FORWARD_BIN = bytes(range(256))
+
+
+class ForwardHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body, content_type="text/plain"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/bin":
+            self._send(200, FORWARD_BIN, "application/octet-stream")
+        elif parsed.path == "/large":
+            self._send(200, b"L" * 12000)
+        else:
+            self._send(200, b"smoke-ok-body")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else b""
+        self._send(200, b"echo:" + body)
+
+
+forward_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ForwardHandler)
+forward_server.daemon_threads = True
+forward_port = forward_server.server_address[1]
+threading.Thread(target=forward_server.serve_forever, daemon=True).start()
+
+alt_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ForwardHandler)
+alt_server.daemon_threads = True
+alt_port = alt_server.server_address[1]
+threading.Thread(target=alt_server.serve_forever, daemon=True).start()
+
+# 1. TCP forward + HTTP sniff + traffic/capture/export/clear.
+fwd_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-http", "host": "127.0.0.1",
+    "port": fwd_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": True, "start": True,
+})
+fwd_listener = created.get("listener", "")
+check(status == 200 and bool(fwd_listener), f"forward listener create failed: {created}")
+if fwd_listener:
+    check(wait_listener(fwd_listener), "forward listener did not start")
+    client = http.client.HTTPConnection("127.0.0.1", fwd_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "smoke.local"})
+    response = client.getresponse()
+    ok_body = response.read()
+    check(response.status == 200 and ok_body == b"smoke-ok-body",
+          f"forwarded /ok response mismatch: {response.status} {ok_body!r}")
+    client.request("GET", "/bin", headers={"Host": "smoke.local"})
+    response = client.getresponse()
+    bin_body = response.read()
+    check(response.status == 200 and bin_body == FORWARD_BIN,
+          f"forwarded /bin response mismatch: len={len(bin_body)}")
+    client.request("POST", "/echo", body=b"post-body",
+                   headers={"Host": "smoke.local", "Content-Type": "text/plain"})
+    response = client.getresponse()
+    echo_body = response.read()
+    check(response.status == 200 and echo_body == b"echo:post-body",
+          f"forwarded /echo response mismatch: {echo_body!r}")
+    client.close()
+
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=plain-http"
+    )[1].get("total", 0) >= 3), "forward HTTP captures were not recorded")
+
+    status, sessions = call("GET", f"/api/transport/listeners/{fwd_listener}/sessions")
+    session_ids = [item.get("id") for item in sessions.get("sessions", [])]
+    check(len(session_ids) >= 1, "forward listener did not record a session")
+    if session_ids:
+        status, rejected = call("POST", f"/api/transport/listeners/{fwd_listener}/send", {
+            "sessionId": session_ids[0], "payload": "x", "encoding": "text",
+        })
+        check(status == 400 and
+              "forwarding" in str(rejected.get("error", "")),
+              f"direct send on a forwarding listener was not rejected: {status} {rejected}")
+
+    status, traffic = call("GET", f"/api/transport/listeners/{fwd_listener}/traffic?after=0")
+    events = traffic.get("events", [])
+    directions = {item.get("direction") for item in events}
+    check(status == 200 and traffic.get("ok") is True and
+          {"c2s", "s2c"}.issubset(directions),
+          f"forward traffic missing directions: {directions}")
+    check(isinstance(traffic.get("firstSeq"), int) and
+          isinstance(traffic.get("nextSeq"), int) and traffic.get("nextSeq", 0) >= len(events),
+          f"forward traffic sequence fields invalid: {traffic.get('firstSeq')} {traffic.get('nextSeq')}")
+    text_payloads = [item.get("payload", {}) for item in events
+                     if item.get("payload", {}).get("text")]
+    check(any(p.get("encoding") == "utf8" and p.get("hex") ==
+              " ".join(f"{b:02x}" for b in p.get("text", "").encode())
+              for p in text_payloads),
+          "forward traffic utf8 payload hex does not match its text")
+    binary_events = [item.get("payload", {}) for item in events
+                     if item.get("direction") == "s2c" and
+                     item.get("payload", {}).get("encoding") == "base64"]
+    check(bool(binary_events), "binary response did not produce a base64 traffic event")
+    decoded_binary = b""
+    for payload in binary_events:
+        try:
+            decoded = base64.b64decode(payload.get("base64", ""))
+        except Exception:
+            decoded = b""
+        check(payload.get("length") == len(decoded) and
+              payload.get("hex") == " ".join(f"{b:02x}" for b in decoded),
+              f"binary traffic payload metadata mismatch: "
+              f"{payload.get('length')} vs {len(decoded)}")
+        decoded_binary += decoded
+    check(FORWARD_BIN in decoded_binary,
+          f"binary traffic payload mismatch: {len(decoded_binary)} bytes")
+
+    status, captures = call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=plain-http&limit=100")
+    check(status == 200 and captures.get("ok") is True and
+          captures.get("total", 0) >= 3 and
+          captures.get("categories", {}).get("plain-http", 0) >= 3,
+          f"forward captures list invalid: {captures.get('total')} {captures.get('categories')}")
+    ids = [item.get("id") for item in captures.get("captures", [])]
+    ok_capture = next((item for item in captures.get("captures", [])
+                       if item.get("path") == "/ok"), {})
+    check(ok_capture.get("summary") == "GET http://smoke.local/ok" and
+          ok_capture.get("method") == "GET" and
+          ok_capture.get("url") == "http://smoke.local/ok" and
+          ok_capture.get("status") == 200,
+          f"plain-http capture summary fields wrong: {ok_capture}")
+    check(all(item.get("id") not in (None, "") for item in captures.get("captures", [])) and
+          len(set(ids)) == len(ids), "capture ids are missing or duplicated")
+    ok_id = ok_capture.get("id", "")
+    if ok_id:
+        status, detail_payload = call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures/{ok_id}")
+        detail = detail_payload.get("capture", {})
+        check(status == 200 and detail_payload.get("ok") is True and
+              detail.get("responseBody", {}).get("text") == "smoke-ok-body" and
+              detail.get("responseBody", {}).get("length") == len(b"smoke-ok-body") and
+              detail.get("requestBody", {}).get("length") == 0 and
+              isinstance(detail.get("requestHeaders"), list) and
+              isinstance(detail.get("responseHeaders"), list) and
+              detail.get("requestBytes", 0) > 0 and detail.get("responseBytes", 0) > 0,
+              f"capture detail mismatch: {detail_payload}")
+        echo_capture = next((item for item in call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=plain-http"
+        )[1].get("captures", []) if item.get("path") == "/echo"), {})
+        if echo_capture.get("id"):
+            status, echo_detail_payload = call(
+                "GET", f"/api/transport/listeners/{fwd_listener}/captures/{echo_capture['id']}")
+            echo_detail = echo_detail_payload.get("capture", {})
+            check(echo_detail.get("requestBody", {}).get("text") == "post-body" and
+                  echo_detail.get("responseBody", {}).get("text") == "echo:post-body",
+                  f"POST capture bodies mismatch: {echo_detail.get('requestBody')} "
+                  f"{echo_detail.get('responseBody')}")
+        export_request = urllib.request.Request(
+            base + f"/api/transport/listeners/{fwd_listener}/captures/{ok_id}/export")
+        with opener.open(export_request, timeout=5) as export_response:
+            export_headers = export_response.headers
+            export_body = export_response.read()
+            check(export_response.status == 200 and
+                  "uvscope-capture-plain-http-" in export_headers.get("Content-Disposition", "") and
+                  "application/json" in export_headers.get("Content-Type", "") and
+                  json.loads(export_body).get("id") == ok_id,
+                  f"capture JSON export mismatch: {export_headers.get('Content-Disposition')}")
+        text_request = urllib.request.Request(
+            base + f"/api/transport/listeners/{fwd_listener}/captures/{ok_id}/export?format=text")
+        with opener.open(text_request, timeout=5) as text_response:
+            text_headers = text_response.headers
+            text_body = text_response.read()
+            check(text_response.status == 200 and
+                  text_headers.get("Content-Disposition", "").endswith('.txt"') and
+                  b"GET http://smoke.local/ok" in text_body,
+                  f"capture text export mismatch: {text_headers.get('Content-Disposition')}")
+        status, missing = call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures/does-not-exist")
+        check(status == 404 and missing.get("ok") is False,
+              f"missing capture should be 404: {status} {missing}")
+        status, bad_category = call(
+            "GET", f"/api/transport/listeners/{fwd_listener}/captures?category=bogus")
+        check(status == 400, f"invalid capture category should be 400: {status} {bad_category}")
+
+    status, searched = call("GET", f"/api/transport/listeners/{fwd_listener}/captures?q=smoke")
+    check(status == 200 and searched.get("total", 0) >= 1,
+          f"capture search did not hit smoke: {searched.get('total')}")
+    status, missed = call("GET", f"/api/transport/listeners/{fwd_listener}/captures?q=no-such-xyz")
+    check(status == 200 and missed.get("total", 0) == 0,
+          f"capture search should be empty: {missed.get('total')}")
+
+    status, cleared = call("DELETE", f"/api/transport/listeners/{fwd_listener}/captures")
+    check(status == 200 and cleared.get("ok") is True, f"capture clear failed: {cleared}")
+    status, after_clear = call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/captures")
+    check(after_clear.get("total", -1) == 0, f"captures not cleared: {after_clear.get('total')}")
+    status, cleared = call("DELETE", f"/api/transport/listeners/{fwd_listener}/traffic")
+    check(status == 200 and cleared.get("ok") is True, f"traffic clear failed: {cleared}")
+    status, after_clear = call(
+        "GET", f"/api/transport/listeners/{fwd_listener}/traffic?after=0")
+    check(after_clear.get("events") == [], f"traffic not cleared: {after_clear.get('events')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{fwd_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"forward listener delete failed: {deleted}")
+
+# 1b. TLS ClientHello sniffing and upstream connection failure handling.
+tls_sink = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+tls_sink.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+tls_sink.bind(("127.0.0.1", 0))
+tls_sink.listen(8)
+tls_sink.settimeout(0.2)
+tls_sink_port = tls_sink.getsockname()[1]
+tls_sink_stop = [False]
+
+
+def tls_sink_loop():
+    while not tls_sink_stop[0]:
+        try:
+            conn, _ = tls_sink.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+
+        def handle_tls_client(client_conn):
+            try:
+                while True:
+                    chunk = client_conn.recv(4096)
+                    if not chunk:
+                        break
+                    client_conn.sendall(b"ack")
+            except OSError:
+                pass
+            finally:
+                client_conn.close()
+
+        threading.Thread(target=handle_tls_client, args=(conn,), daemon=True).start()
+
+
+threading.Thread(target=tls_sink_loop, daemon=True).start()
+tls_sniff_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-tls-sniff", "host": "127.0.0.1",
+    "port": tls_sniff_port, "forwardHost": "127.0.0.1", "forwardPort": tls_sink_port,
+    "sniff": True, "start": True,
+})
+tls_sniff_listener = created.get("listener", "")
+check(status == 200 and bool(tls_sniff_listener),
+      f"TLS sniff listener create failed: {created}")
+if tls_sniff_listener:
+    check(wait_listener(tls_sniff_listener), "TLS sniff listener did not start")
+    client_hello = bytes([
+        0x16, 0x03, 0x01, 0x00, 0x62, 0x01, 0x00, 0x00, 0x5e, 0x03, 0x03, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x06, 0x13, 0x01,
+        0x13, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10,
+        0x00, 0x0e, 0x00, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65,
+        0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, 0x68,
+        0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31, 0x00, 0x2b,
+        0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03,
+    ])
+    client = socket.create_connection(("127.0.0.1", tls_sniff_port), timeout=5)
+    client.sendall(client_hello[:12])
+    time.sleep(0.1)
+    client.sendall(client_hello[12:])
+    client.settimeout(5)
+    ack = client.recv(4096)
+    client.close()
+    check(ack == b"ack", f"TLS sniff relay mismatch: {ack!r}")
+    tls_event = {}
+    tls_deadline = time.time() + 5
+    while time.time() < tls_deadline and not tls_event:
+        _, event_payload = call(
+            "GET", f"/api/transport/listeners/{tls_sniff_listener}/events?after=0&limit=100")
+        tls_event = next((item for item in event_payload.get("events", [])
+                          if item.get("type") == "tls-hello"), {})
+        if not tls_event:
+            time.sleep(0.1)
+    check(bool(tls_event), "TLS ClientHello event was not emitted")
+    check(tls_event.get("sni") == "example.com" and
+          tls_event.get("alpn") == ["h2", "http/1.1"] and
+          tls_event.get("version") == "TLSv1.3",
+          f"TLS ClientHello event fields wrong: {tls_event}")
+    status, tls_caps = call(
+        "GET", f"/api/transport/listeners/{tls_sniff_listener}/captures")
+    check(tls_caps.get("total", 0) == 0, "TLS stream produced an HTTP capture")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{tls_sniff_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"TLS sniff listener delete failed: {deleted}")
+tls_sink_stop[0] = True
+tls_sink.close()
+
+refused_port = pick_port()
+refused_local = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-refused", "host": "127.0.0.1",
+    "port": refused_local, "forwardHost": "127.0.0.1", "forwardPort": refused_port,
+    "start": True,
+})
+refused_listener = created.get("listener", "")
+check(status == 200 and bool(refused_listener),
+      f"refused listener create failed: {created}")
+if refused_listener:
+    check(wait_listener(refused_listener), "refused listener did not start")
+    client = socket.create_connection(("127.0.0.1", refused_local), timeout=5)
+    client.settimeout(5)
+    client.sendall(b"GET / HTTP/1.1\r\n\r\n")
+    try:
+        closed_reply = client.recv(1024)
+    except OSError:
+        closed_reply = b""
+    client.close()
+    check(closed_reply == b"", f"failed upstream connection was not closed: {closed_reply!r}")
+    check(wait_until(lambda: bool(call(
+        "GET", f"/api/transport/listeners/{refused_listener}/sessions"
+    )[1].get("sessions"))), "refused listener did not record a session")
+    status, refused_sessions = call(
+        "GET", f"/api/transport/listeners/{refused_listener}/sessions")
+    failed_session = refused_sessions.get("sessions", [{}])[0]
+    if failed_session.get("id"):
+        status, session_events = call(
+            "GET", f"/api/transport/listeners/{refused_listener}/sessions/"
+                   f"{failed_session['id']}/events?after=0")
+        errors = [item.get("error", "") for item in session_events.get("events", [])
+                  if item.get("type") == "error"]
+        check(bool(errors) and any("failed" in err or "refused" in err for err in errors),
+              f"refused upstream did not record an error event: {errors}")
+    _, refused_state = call("GET", f"/api/transport/listeners/{refused_listener}")
+    check(refused_state.get("listener", {}).get("state") == "listening",
+          f"listener left listening after upstream failure: {refused_state.get('listener')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{refused_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"refused listener delete failed: {deleted}")
+
+# 2. UDP forwarding.
+udp_upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+udp_upstream.bind(("127.0.0.1", 0))
+udp_upstream_port = udp_upstream.getsockname()[1]
+udp_upstream.settimeout(0.2)
+udp_stop = threading.Event()
+
+
+def udp_forward_echo():
+    while not udp_stop.is_set():
+        try:
+            data, peer = udp_upstream.recvfrom(65536)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        udp_upstream.sendto(b"udp:" + data, peer)
+
+
+threading.Thread(target=udp_forward_echo, daemon=True).start()
+udp_fwd_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "udp", "name": "smoke-forward-udp", "host": "127.0.0.1",
+    "port": udp_fwd_port, "forwardHost": "127.0.0.1",
+    "forwardPort": udp_upstream_port, "sniff": True, "start": True,
+})
+udp_fwd_listener = created.get("listener", "")
+check(status == 200 and bool(udp_fwd_listener), f"UDP forward create failed: {created}")
+if udp_fwd_listener:
+    check(wait_listener(udp_fwd_listener), "UDP forward listener did not start")
+    udp_client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    udp_client.bind(("127.0.0.1", 0))
+    udp_client.settimeout(5)
+    udp_client.sendto(b"udp-smoke", ("127.0.0.1", udp_fwd_port))
+    try:
+        udp_reply, _ = udp_client.recvfrom(4096)
+    except socket.timeout:
+        udp_reply = b""
+    check(udp_reply == b"udp:udp-smoke", f"UDP forward reply mismatch: {udp_reply!r}")
+    udp_client.close()
+    status, udp_traffic = call(
+        "GET", f"/api/transport/listeners/{udp_fwd_listener}/traffic?after=0")
+    udp_directions = {item.get("direction") for item in udp_traffic.get("events", [])}
+    check(status == 200 and {"c2s", "s2c"}.issubset(udp_directions),
+          f"UDP forward traffic missing directions: {udp_directions}")
+    status, udp_snapshot = call("GET", f"/api/transport/listeners/{udp_fwd_listener}")
+    udp_state = udp_snapshot.get("listener", {})
+    check(udp_state.get("datagrams", 0) >= 1 and udp_state.get("receivedBytes", 0) >= 9 and
+          udp_state.get("sentBytes", 0) >= len(b"udp:udp-smoke"),
+          f"UDP forward counters wrong: {udp_state}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{udp_fwd_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"UDP forward delete failed: {deleted}")
+udp_stop.set()
+udp_upstream.close()
+
+# 3. Capture cache eviction with a 64 KiB limit.
+cache_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-cache", "host": "127.0.0.1",
+    "port": cache_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": True, "cacheLimitBytes": 65536, "start": True,
+})
+cache_listener = created.get("listener", "")
+check(status == 200 and bool(cache_listener), f"cache listener create failed: {created}")
+if cache_listener:
+    check(wait_listener(cache_listener), "cache listener did not start")
+    client = http.client.HTTPConnection("127.0.0.1", cache_port, timeout=5)
+    client.request("GET", "/large?i=0", headers={"Host": "cache.test"})
+    response = client.getresponse()
+    response.read()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures"
+    )[1].get("total", 0) >= 1), "first cache capture was not recorded")
+    status, initial = call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures?limit=500")
+    oldest_id = initial.get("captures", [{}])[-1].get("id", "")
+    check(bool(oldest_id), "first cache capture id missing")
+    for index in range(1, 9):
+        client.request("GET", f"/large?i={index}", headers={"Host": "cache.test"})
+        response = client.getresponse()
+        response.read()
+    client.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures?limit=500"
+    )[1].get("nextSeq", 0) >= 9), "cache captures were not recorded")
+    status, cached = call(
+        "GET", f"/api/transport/listeners/{cache_listener}/captures?category=plain-http&limit=500")
+    cached_items = cached.get("captures", [])
+    cached_ids = [item.get("id") for item in cached_items]
+    sequences = [item.get("seq") for item in cached_items]
+    check(status == 200 and cached.get("limitBytes") == 65536 and
+          cached.get("totalBytes", 1 << 60) <= 65536,
+          f"capture cache byte invariant broken: {cached.get('totalBytes')} / {cached.get('limitBytes')}")
+    check(oldest_id and oldest_id not in cached_ids,
+          "oldest capture was not evicted by the cache limit")
+    check(bool(cached_items) and sequences == sorted(sequences, reverse=True),
+          f"capture list is not ordered newest-first: {sequences}")
+    check(any(item.get("url", "").endswith("?i=8") for item in cached_items),
+          "newest capture is missing after eviction")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{cache_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"cache listener delete failed: {deleted}")
+
+# 4. Isolated forwarding: captures/traffic over IPC and child reaping.
+iso_fwd_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-isolated", "host": "127.0.0.1",
+    "port": iso_fwd_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": True, "isolated": True, "start": True,
+})
+iso_fwd_listener = created.get("listener", "")
+check(status == 200 and bool(iso_fwd_listener), f"isolated forward create failed: {created}")
+if iso_fwd_listener:
+    check(wait_listener(iso_fwd_listener), "isolated forward listener did not start")
+    _, iso_snapshot_payload = call("GET", f"/api/transport/listeners/{iso_fwd_listener}")
+    iso_state = iso_snapshot_payload.get("listener", {})
+    iso_pid = iso_state.get("pid", 0)
+    check(iso_state.get("state") == "listening" and iso_pid > 0,
+          f"isolated forward snapshot invalid: {iso_state}")
+    client = http.client.HTTPConnection("127.0.0.1", iso_fwd_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "iso.local"})
+    response = client.getresponse()
+    iso_body = response.read()
+    check(response.status == 200 and iso_body == b"smoke-ok-body",
+          f"isolated forward response mismatch: {iso_body!r}")
+    client.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures?category=plain-http"
+    )[1].get("total", 0) >= 1), "isolated forward capture was not visible via IPC")
+    status, iso_traffic = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/traffic?after=0")
+    iso_directions = {item.get("direction") for item in iso_traffic.get("events", [])}
+    check(status == 200 and {"c2s", "s2c"}.issubset(iso_directions),
+          f"isolated forward traffic missing directions: {iso_directions}")
+    status, iso_caps = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures?category=plain-http")
+    check(status == 200 and iso_caps.get("total", 0) >= 1 and
+          iso_caps.get("captures", [{}])[0].get("summary") == "GET http://iso.local/ok",
+          f"isolated capture fields wrong: {iso_caps}")
+    if iso_caps.get("captures"):
+        iso_cid = iso_caps["captures"][0]["id"]
+        status, iso_detail = call(
+            "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures/{iso_cid}")
+        check(status == 200 and iso_detail.get("capture", {}).get("responseBody", {}).get("text")
+              == "smoke-ok-body", f"isolated capture detail wrong: {iso_detail}")
+        iso_export_request = urllib.request.Request(
+            base + f"/api/transport/listeners/{iso_fwd_listener}/captures/"
+                   f"{iso_cid}/export")
+        with opener.open(iso_export_request, timeout=5) as iso_export_response:
+            iso_export_headers = iso_export_response.headers
+            iso_export_body = iso_export_response.read()
+            check(iso_export_response.status == 200 and
+                  "uvscope-capture-plain-http-" in
+                  iso_export_headers.get("Content-Disposition", "") and
+                  json.loads(iso_export_body).get("id") == iso_cid,
+                  f"isolated capture export wrong: "
+                  f"{iso_export_headers.get('Content-Disposition')}")
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}"
+    )[1].get("listener", {}).get("captureCount", 0) >= 1),
+          "isolated telemetry did not report captureCount")
+    status, iso_cleared = call(
+        "DELETE", f"/api/transport/listeners/{iso_fwd_listener}/captures")
+    check(status == 200 and iso_cleared.get("ok") is True,
+          f"isolated capture clear failed: {iso_cleared}")
+    status, iso_after = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/captures")
+    check(iso_after.get("total", -1) == 0,
+          f"isolated captures were not cleared: {iso_after.get('total')}")
+    status, iso_cleared = call(
+        "DELETE", f"/api/transport/listeners/{iso_fwd_listener}/traffic")
+    check(status == 200 and iso_cleared.get("ok") is True,
+          f"isolated traffic clear failed: {iso_cleared}")
+    status, iso_after = call(
+        "GET", f"/api/transport/listeners/{iso_fwd_listener}/traffic?after=0")
+    check(iso_after.get("events") == [],
+          f"isolated traffic was not cleared: {iso_after.get('events')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{iso_fwd_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"isolated forward delete failed: {deleted}")
+    if os.name == "posix" and iso_pid:
+        reaped = False
+        for _ in range(80):
+            try:
+                os.kill(iso_pid, 0)
+            except ProcessLookupError:
+                reaped = True
+                break
+            except PermissionError:
+                pass
+            time.sleep(0.1)
+        check(reaped, f"isolated forward child was not reaped: {iso_pid}")
+
+# 5. PATCH toggles sniff, cacheLimitBytes, forwardPort and isolated.
+patch_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-patch", "host": "127.0.0.1",
+    "port": patch_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "sniff": False, "start": True,
+})
+patch_listener = created.get("listener", "")
+check(status == 200 and bool(patch_listener), f"PATCH listener create failed: {created}")
+if patch_listener:
+    check(wait_listener(patch_listener), "PATCH listener did not start")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "patch.local"})
+    response = client.getresponse()
+    response.read()
+    client.close()
+    time.sleep(0.2)
+    status, before_caps = call(
+        "GET", f"/api/transport/listeners/{patch_listener}/captures")
+    check(before_caps.get("total", -1) == 0,
+          f"captures recorded with sniff disabled: {before_caps.get('total')}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}", {"sniff": True})
+    check(status == 200 and patched.get("ok") is True, f"PATCH sniff failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH sniff listener did not restart")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "patch.local"})
+    response = client.getresponse()
+    response.read()
+    client.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{patch_listener}/captures?category=plain-http"
+    )[1].get("total", 0) >= 1), "PATCH sniff=true did not record captures")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}",
+        {"cacheLimitBytes": 65536, "forwardPort": alt_port})
+    check(status == 200 and patched.get("ok") is True, f"PATCH forward settings failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH forwardPort listener did not restart")
+    _, patched_snapshot = call("GET", f"/api/transport/listeners/{patch_listener}")
+    patch_state = patched_snapshot.get("listener", {})
+    check(patch_state.get("cacheLimitBytes") == 65536 and
+          patch_state.get("forwardPort") == alt_port,
+          f"PATCH forward settings not applied: {patch_state}")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("POST", "/echo", body=b"via-alt",
+                   headers={"Host": "patch.local", "Content-Type": "text/plain"})
+    response = client.getresponse()
+    alt_body = response.read()
+    client.close()
+    check(response.status == 200 and alt_body == b"echo:via-alt",
+          f"PATCH forwardPort did not take effect: {alt_body!r}")
+    _, patched_caps = call(
+        "GET", f"/api/transport/listeners/{patch_listener}/captures?limit=500")
+    check(patched_caps.get("limitBytes") == 65536,
+          f"PATCH cacheLimitBytes not reflected: {patched_caps.get('limitBytes')}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}", {"isolated": True})
+    check(status == 200 and patched.get("ok") is True, f"PATCH isolated=true failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH isolated=true listener did not start")
+    _, iso_switch = call("GET", f"/api/transport/listeners/{patch_listener}")
+    check(iso_switch.get("listener", {}).get("isolated") is True and
+          iso_switch.get("listener", {}).get("pid", 0) > 0,
+          f"PATCH isolated=true snapshot wrong: {iso_switch.get('listener')}")
+    client = http.client.HTTPConnection("127.0.0.1", patch_port, timeout=5)
+    client.request("GET", "/ok", headers={"Host": "patch.local"})
+    response = client.getresponse()
+    switch_body = response.read()
+    client.close()
+    check(response.status == 200 and switch_body == b"smoke-ok-body",
+          f"PATCH isolated=true forward failed: {switch_body!r}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{patch_listener}", {"isolated": False})
+    check(status == 200 and patched.get("ok") is True, f"PATCH isolated=false failed: {patched}")
+    check(wait_listener(patch_listener), "PATCH isolated=false listener did not start")
+    _, local_switch = call("GET", f"/api/transport/listeners/{patch_listener}")
+    check(local_switch.get("listener", {}).get("isolated") is False and
+          local_switch.get("listener", {}).get("pid", 0) == 0,
+          f"PATCH isolated=false snapshot wrong: {local_switch.get('listener')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{patch_listener}")
+    check(status == 200 and deleted.get("ok") is True, f"PATCH listener delete failed: {deleted}")
+
+# 6. Intercept mode reports an explicit unsupported error.
+intercept_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-intercept", "host": "127.0.0.1",
+    "port": intercept_port, "intercept": "https", "start": False,
+})
+intercept_listener = created.get("listener", "")
+check(status == 200 and bool(intercept_listener),
+      f"intercept listener create failed: {created}")
+if intercept_listener:
+    status, started = call(
+        "POST", f"/api/transport/listeners/{intercept_listener}/start")
+    check(status == 400 and "intercept" in str(started.get("error", "")).lower(),
+          f"intercept start should fail explicitly: {status} {started}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{intercept_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"intercept listener delete failed: {deleted}")
+
+forward_server.shutdown()
+forward_server.server_close()
+alt_server.shutdown()
+alt_server.server_close()
 
 def recv_exact(sock, size):
     data = b""
