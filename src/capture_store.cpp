@@ -231,6 +231,76 @@ bool CaptureStore::add_http(const CaptureDraft& draft) {
   return true;
 }
 
+bool CaptureStore::add_mysql(const CaptureDraft& draft) {
+  nlohmann::json fields = draft.fields.is_object() ? draft.fields : nlohmann::json::object();
+  std::uint64_t bytes = 0;
+  if (fields.contains("bytes") && fields["bytes"].is_number_unsigned()) {
+    bytes = fields["bytes"].get<std::uint64_t>();
+  }
+  fields.erase("bytes");
+  fields.erase("id");
+  fields.erase("seq");
+  fields.erase("at");
+  fields.erase("sessionId");
+  fields.erase("category");
+  fields.erase("summary");
+  fields.erase("truncated");
+  fields.erase("requestBody");
+  fields.erase("responseBody");
+
+  std::string sql;
+  if (fields.contains("sql") && fields["sql"].is_string()) {
+    sql = fields["sql"].get<std::string>();
+  }
+  std::size_t keep = sql.size();
+  nlohmann::json detail;
+  std::size_t serialized_size = 0;
+  while (true) {
+    detail = nlohmann::json::object();
+    detail["id"] = make_id();
+    detail["seq"] = std::uint64_t{0};
+    detail["at"] = now_iso8601();
+    detail["sessionId"] = draft.session_id;
+    detail["category"] = draft.category.empty() ? std::string("plain-mysql") : draft.category;
+    detail["summary"] = draft.summary;
+    detail["bytes"] = bytes;
+    detail["truncated"] = draft.truncated || keep < sql.size();
+    for (auto it = fields.begin(); it != fields.end(); ++it) detail[it.key()] = it.value();
+    if (!sql.empty() || fields.contains("sql")) detail["sql"] = sql.substr(0, keep);
+    serialized_size = detail.dump().size();
+    if (serialized_size <= limit_bytes_) break;
+    if (keep == 0) return false;
+    keep /= 2;
+  }
+
+  std::uint64_t seq = 0;
+  std::string id;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    seq = next_seq_++;
+    id = detail["id"].get<std::string>();
+    detail["seq"] = seq;
+    serialized_size = detail.dump().size();
+    if (serialized_size > limit_bytes_) return false;
+    Entry entry;
+    entry.seq = seq;
+    entry.id = id;
+    entry.category = detail["category"].get<std::string>();
+    entry.summary = detail;
+    entry.detail = std::move(detail);
+    entry.summary.erase("requestHeaders");
+    entry.summary.erase("responseHeaders");
+    entry.summary.erase("requestBody");
+    entry.summary.erase("responseBody");
+    entry.search = search_text(entry.detail, sql);
+    entry.bytes = serialized_size;
+    total_bytes_ += entry.bytes;
+    entries_.push_back(std::move(entry));
+    evict_locked();
+  }
+  return true;
+}
+
 bool CaptureStore::add(nlohmann::json& capture) {
   if (!capture.is_object()) return false;
   {
@@ -366,6 +436,41 @@ std::string CaptureStore::to_text(const nlohmann::json& capture) {
   if (capture.contains("method")) out += "method: " + capture.value("method", std::string()) + "\n";
   if (capture.contains("url")) out += "url: " + capture.value("url", std::string()) + "\n";
   if (capture.contains("status")) out += "status: " + std::to_string(capture.value("status", 0)) + "\n";
+  if (capture.contains("command")) out += "command: " + capture.value("command", std::string()) + "\n";
+  if (capture.contains("database") && !capture.value("database", std::string()).empty()) {
+    out += "database: " + capture.value("database", std::string()) + "\n";
+  }
+  if (capture.contains("sql")) out += "sql: " + capture.value("sql", std::string()) + "\n";
+  if (capture.contains("ok")) out += std::string("ok: ") + (capture.value("ok", false) ? "true" : "false") + "\n";
+  if (capture.contains("affectedRows")) {
+    out += "affectedRows: " + std::to_string(capture.value("affectedRows", std::uint64_t{0})) + "\n";
+  }
+  if (capture.contains("lastInsertId")) {
+    out += "lastInsertId: " + std::to_string(capture.value("lastInsertId", std::uint64_t{0})) + "\n";
+  }
+  if (capture.contains("warnings")) {
+    out += "warnings: " + std::to_string(capture.value("warnings", 0)) + "\n";
+  }
+  if (capture.contains("errorCode")) {
+    out += "errorCode: " + std::to_string(capture.value("errorCode", 0)) + "\n";
+  }
+  if (capture.contains("errorMessage") && !capture.value("errorMessage", std::string()).empty()) {
+    out += "errorMessage: " + capture.value("errorMessage", std::string()) + "\n";
+  }
+  if (capture.contains("rowCount")) {
+    out += "rowCount: " + std::to_string(capture.value("rowCount", std::uint64_t{0})) + "\n";
+  }
+  if (capture.contains("columnCount")) {
+    out += "columnCount: " + std::to_string(capture.value("columnCount", 0)) + "\n";
+  }
+  if (capture.contains("columns") && capture["columns"].is_array()) {
+    std::string joined;
+    for (const auto& column : capture["columns"]) {
+      if (!joined.empty()) joined += ", ";
+      if (column.is_string()) joined += column.get<std::string>();
+    }
+    if (!joined.empty()) out += "columns: " + joined + "\n";
+  }
   if (capture.contains("requestHeaders") && capture["requestHeaders"].is_array()) {
     out += "\n[request headers]\n";
     for (const auto& h : capture["requestHeaders"]) {

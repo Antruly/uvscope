@@ -177,6 +177,7 @@ set(UVSCOPE_SOURCES
   src/ipc.cpp
   src/listener_child.cpp
   src/mitm_certs.cpp
+  src/mysql_protocol.cpp
   src/net_probe.cpp
   src/preview_store.cpp
   src/process_manager.cpp

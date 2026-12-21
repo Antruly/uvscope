@@ -61,6 +61,9 @@ class CaptureStore {
   // Add a protocol capture. Returns false only when the entry cannot be made
   // to fit inside the byte limit even after shrinking its body samples.
   bool add_http(const CaptureDraft& draft);
+  // MySQL capture insertion (COM_QUERY/COM_STMT_PREPARE/COM_INIT_DB). Uses the
+  // same common fields, byte limit and eviction policy as add_http.
+  bool add_mysql(const CaptureDraft& draft);
   // Generic entry insertion (used by tests and future protocol phases).
   bool add(nlohmann::json& capture);
 

@@ -36,6 +36,7 @@
 #include "ipc.h"
 #include "listener_child.h"
 #include "mitm_certs.h"
+#include "mysql_protocol.h"
 #include "net_probe.h"
 #include "protocol_sniff.h"
 #include "proxy_child.h"
@@ -5647,6 +5648,263 @@ int Application::self_check() {
     cfg_error.clear();
     check(validate_listener_config(bad, &cfg_error),
           "listener config accepts https interception with an upstream target");
+  }
+
+  // MySQL protocol framing, handshake recognition and conversation parsing.
+  {
+    auto packet_bytes = [](std::uint8_t seq, const std::string& payload) {
+      std::string out;
+      const std::uint32_t len = static_cast<std::uint32_t>(payload.size());
+      out.push_back(static_cast<char>(len & 0xFF));
+      out.push_back(static_cast<char>((len >> 8) & 0xFF));
+      out.push_back(static_cast<char>((len >> 16) & 0xFF));
+      out.push_back(static_cast<char>(seq));
+      out += payload;
+      return out;
+    };
+    auto lenenc_str = [](const std::string& s) {
+      std::string out;
+      out.push_back(static_cast<char>(s.size()));
+      out += s;
+      return out;
+    };
+    auto handshake_response = [](std::uint32_t caps, std::size_t size) {
+      std::string out(size, '\0');
+      out[0] = static_cast<char>(caps & 0xFF);
+      out[1] = static_cast<char>((caps >> 8) & 0xFF);
+      out[2] = static_cast<char>((caps >> 16) & 0xFF);
+      out[3] = static_cast<char>((caps >> 24) & 0xFF);
+      return out;
+    };
+
+    // Framer: split reads, coalesced packets and oversize rejection.
+    {
+      MysqlFramer framer;
+      const std::string one = packet_bytes(0, "hello");
+      const std::string two = packet_bytes(1, "world!");
+      framer.feed(one.data(), 2);
+      check(framer.take_packets().empty(), "mysql framer waits for a full header");
+      framer.feed(one.data() + 2, one.size() - 2);
+      auto packets = framer.take_packets();
+      check(packets.size() == 1 && packets[0].seq == 0 &&
+                packets[0].payload == "hello",
+            "mysql framer handles a fragmented packet");
+      std::string combined = one + two;
+      framer.feed(combined.data(), combined.size());
+      packets = framer.take_packets();
+      check(packets.size() == 2 && packets[0].payload == "hello" &&
+                packets[1].seq == 1 && packets[1].payload == "world!",
+            "mysql framer splits coalesced packets");
+
+      MysqlFramer limited(16);
+      std::string oversized;
+      oversized.push_back(17);
+      oversized.push_back(0);
+      oversized.push_back(0);
+      oversized.push_back(0);
+      oversized.append(17, 'x');
+      limited.feed(oversized.data(), oversized.size());
+      check(limited.failed() && limited.take_packets().empty(),
+            "mysql framer rejects a packet above its payload limit");
+
+      std::string raw = one + std::string("\x16\x03\x01tlshello", 11);
+      MysqlPacket extracted;
+      std::string raw_packet;
+      const auto status = extract_mysql_packet(&raw, &extracted, &raw_packet);
+      check(status == MysqlExtractStatus::Packet && raw_packet == one &&
+                raw == std::string("\x16\x03\x01tlshello", 11) &&
+                extracted.seq == 0 && extracted.payload == "hello",
+            "mysql extract leaves trailing TLS bytes untouched");
+    }
+
+    // Greeting and SSLRequest recognition.
+    {
+      std::string greeting;
+      greeting.push_back(0x0a);
+      greeting += "8.0.36";
+      greeting.push_back('\0');
+      greeting.append("\x07\x00\x00\x00", 4);  // thread id 7
+      greeting.append("12345678", 8);
+      greeting.push_back('\0');
+      greeting.append("\x00\x0a", 2);  // flags low: PROTOCOL_41 | SSL
+      greeting.push_back(0x21);
+      greeting.append("\x02\x00", 2);  // status flags
+      greeting.append("\x08\x00", 2);  // flags high: PLUGIN_AUTH
+      greeting.push_back(0x15);        // auth plugin data length
+      greeting.append(10, '\0');
+      greeting.append("abcdefghijkl", 12);
+      greeting.push_back('\0');
+      greeting += "mysql_native_password";
+      greeting.push_back('\0');
+      check(looks_like_mysql_greeting(greeting) && !looks_like_mysql_greeting("x"),
+            "mysql greeting detection checks protocol 10");
+      MysqlGreeting parsed;
+      check(parse_greeting(greeting, &parsed) && parsed.server_version == "8.0.36" &&
+                parsed.thread_id == 7 && parsed.client_ssl &&
+                (parsed.capability_flags & kMysqlClientPluginAuth) != 0 &&
+                parsed.auth_plugin_name == "mysql_native_password",
+            "mysql greeting fields parse");
+
+      const std::string ssl = handshake_response(kMysqlClientSsl | 0x00000200, 32);
+      check(is_ssl_request(ssl), "mysql SSLRequest recognised");
+      check(!is_ssl_request(ssl.substr(0, 31)) &&
+                !is_ssl_request(handshake_response(0x00000200, 32)),
+            "mysql SSLRequest requires 32 bytes and CLIENT_SSL");
+      const std::string response = handshake_response(0x00000200, 32);
+      check(looks_like_handshake_response(response) && !looks_like_handshake_response(ssl) &&
+                !looks_like_handshake_response("short"),
+            "mysql handshake response recognition excludes SSLRequest");
+    }
+
+    // Conversation parser: auth produces no capture; SQL commands do.
+    {
+      MysqlConversationParser parser;
+      MysqlPacket pkt;
+      pkt.seq = 0;
+      pkt.payload = std::string(1, '\x0a') + "8.0.0\0";
+      parser.on_server_packet(pkt);
+      pkt.seq = 1;
+      pkt.payload = handshake_response(kMysqlClientSsl | 0x00000200, 32);
+      parser.on_client_packet(pkt);  // SSLRequest
+      pkt.seq = 2;
+      pkt.payload = handshake_response(0x00000200, 32);
+      parser.on_client_packet(pkt);  // HandshakeResponse41
+      pkt.seq = 3;
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);  // auth OK
+      check(parser.take_results().empty(), "mysql auth phase produces no captures");
+
+      // COM_QUERY + result set with one column and one row.
+      pkt.seq = 0;
+      pkt.payload = std::string(1, '\x03') + "SELECT 1";
+      parser.on_client_packet(pkt);
+      pkt.seq = 1;
+      pkt.payload = std::string(1, '\x01');
+      parser.on_server_packet(pkt);
+      pkt.seq = 2;
+      pkt.payload = lenenc_str("def") + lenenc_str("db") + lenenc_str("t") +
+                    lenenc_str("t") + lenenc_str("1") + lenenc_str("1");
+      parser.on_server_packet(pkt);
+      pkt.seq = 3;
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);  // EOF after columns
+      pkt.seq = 4;
+      pkt.payload = std::string("\x01" "1", 2);
+      parser.on_server_packet(pkt);  // row
+      pkt.seq = 5;
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);  // EOF after rows
+      auto results = parser.take_results();
+      check(results.size() == 1 && results[0].ok && results[0].sql == "SELECT 1" &&
+                results[0].command == "query" && results[0].row_count == 1 &&
+                results[0].column_count == 1 && results[0].columns.size() == 1 &&
+                results[0].columns[0] == "1" && results[0].request_bytes > 0 &&
+                results[0].response_bytes > 0,
+            "mysql COM_QUERY result set parses");
+
+      // COM_QUERY with multi-column/multi-row result set.
+      pkt.payload = std::string(1, '\x03') + "SELECT a, b FROM t";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string(1, '\x02');
+      parser.on_server_packet(pkt);
+      pkt.payload = lenenc_str("def") + lenenc_str("db") + lenenc_str("t") +
+                    lenenc_str("t") + lenenc_str("a") + lenenc_str("a");
+      parser.on_server_packet(pkt);
+      pkt.payload = lenenc_str("def") + lenenc_str("db") + lenenc_str("t") +
+                    lenenc_str("t") + lenenc_str("b") + lenenc_str("b");
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\x01" "1" "\x01" "2", 4);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\x01" "3" "\x01" "4", 4);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string("\xfe\x00\x00\x02\x00", 5);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && results[0].row_count == 2 &&
+                results[0].column_count == 2 && results[0].columns.size() == 2 &&
+                results[0].columns[0] == "a" && results[0].columns[1] == "b",
+            "mysql multi-column result set parses");
+
+      // COM_QUERY OK response with affected rows / last insert id / warnings.
+      pkt.payload = std::string(1, '\x03') + "INSERT INTO t VALUES (1)";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x02\x05\x02\x00\x01\x00", 7);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && results[0].ok && results[0].has_ok_fields &&
+                results[0].affected_rows == 2 && results[0].last_insert_id == 5 &&
+                results[0].warnings == 1,
+            "mysql OK packet fields parse");
+
+      // COM_QUERY ERR response.
+      pkt.payload = std::string(1, '\x03') + "SELECT bad";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\xff\x28\x04#42000syntax error", 21);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && !results[0].ok && results[0].error_code == 1064 &&
+                results[0].error_message == "syntax error",
+            "mysql ERR packet fields parse");
+
+      // COM_INIT_DB and COM_STMT_PREPARE.
+      pkt.payload = std::string(1, '\x02') + "mydb";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);
+      pkt.payload = std::string(1, '\x16') + "SELECT ?";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00", 12);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 2 && results[0].command == "init_db" &&
+                results[0].database == "mydb" && results[0].ok &&
+                results[1].command == "prepare" && results[1].sql == "SELECT ?",
+            "mysql COM_INIT_DB and COM_STMT_PREPARE parse");
+
+      // Other commands and malformed packets do not break later queries.
+      pkt.payload = std::string(1, '\x0e');  // COM_PING
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);
+      check(parser.take_results().empty(), "mysql non-SQL commands produce no captures");
+      pkt.payload = std::string("\xff\x01", 2);  // malformed ERR
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\xff", 1);
+      parser.on_server_packet(pkt);
+      parser.take_results();
+      pkt.payload = std::string(1, '\x03') + "SELECT 2";
+      parser.on_client_packet(pkt);
+      pkt.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      parser.on_server_packet(pkt);
+      results = parser.take_results();
+      check(results.size() == 1 && results[0].sql == "SELECT 2",
+            "mysql malformed traffic does not break later queries");
+
+      // Draft building and CaptureStore add_mysql.
+      CaptureStore store(8192);
+      CaptureDraft draft = build_mysql_capture_draft(results[0], "session-1", "mysql-tls");
+      check(draft.summary == "SELECT 2" && draft.fields.value("command", "") == "query" &&
+                draft.fields.value("ok", false) && draft.category == "mysql-tls",
+            "mysql capture draft fields are populated");
+      check(store.add_mysql(draft), "capture store accepts a mysql capture");
+      auto listed = store.list("mysql-tls", "", 10, 0);
+      check(store.count() == 1 && listed.value("total", 0) == 1 &&
+                listed["captures"][0].value("sql", "") == "SELECT 2" &&
+                listed["captures"][0].contains("errorCode") &&
+                listed["captures"][0].contains("rowCount") &&
+                listed["categories"].value("mysql-tls", 0) == 1,
+            "capture store mysql list fields are present");
+      nlohmann::json detail;
+      const std::string cid = listed["captures"][0].value("id", "");
+      check(store.get(cid, &detail) && detail.value("sql", "") == "SELECT 2" &&
+                detail.value("durationMs", -1) >= 0 &&
+                detail.contains("requestBytes") && detail.contains("responseBytes"),
+            "capture store mysql detail includes all fields");
+      check(CaptureStore::to_text(detail).find("sql: SELECT 2") != std::string::npos,
+            "capture store mysql text export includes the SQL");
+    }
   }
 
   // Capture store invariants: FIFO byte-limit eviction and single-entry
