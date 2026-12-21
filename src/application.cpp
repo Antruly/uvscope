@@ -5648,6 +5648,10 @@ int Application::self_check() {
     cfg_error.clear();
     check(validate_listener_config(bad, &cfg_error),
           "listener config accepts https interception with an upstream target");
+    bad.intercept = "mysql-tls";
+    cfg_error.clear();
+    check(validate_listener_config(bad, &cfg_error),
+          "listener config accepts mysql-tls interception with an upstream target");
   }
 
   // MySQL protocol framing, handshake recognition and conversation parsing.

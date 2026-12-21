@@ -390,21 +390,21 @@ New listener fields:
 - `forwardHost` / `forwardPort`: optional upstream target. Both are required together;
   `forwardPort` must be 1–65535 and the target must not loop back to the listener's own
   `host:port`. Hostnames, IPv4 and IPv6 are resolved asynchronously with `uv_getaddrinfo`.
-- `sniff` (default `false`): parse forwarded TCP streams for cleartext HTTP and TLS ClientHello
-  metadata. UDP listeners accept the flag but do not parse datagrams.
+- `sniff` (default `false`): parse forwarded TCP streams for cleartext HTTP, TLS ClientHello
+  metadata and plain MySQL commands. UDP listeners accept the flag but do not parse datagrams.
 - `intercept` (default `""`): `""`, `"https"` or `"mysql-tls"`. `"https"` runs HTTPS
-  man-in-the-middle interception (see below). `"mysql-tls"` is reserved: `POST .../start` (and
-  `POST` with `start: true`) fails with `intercept mode not implemented yet` while the listener
-  stays in `error`. Any non-empty `intercept` requires `transport: "tcp"` and an upstream
+  man-in-the-middle interception and `"mysql-tls"` runs MySQL TLS man-in-the-middle interception
+  (see below). Any non-empty `intercept` requires `transport: "tcp"` and an upstream
   `forwardHost`/`forwardPort` target; missing targets return
   `intercept requires an upstream forward target`. UDP interception is rejected during validation.
 - `cacheLimitBytes`: capture cache byte budget, 65536–536870912 (default 4 MiB). Changing it via
   `PATCH` updates the running in-process cache immediately and evicts oldest entries if needed.
-- `certId`, `certPem`, `keyPem`, `hasCertKey`: server certificate material for `intercept: "https"`.
-  Custom PEM pairs are stored under `<data>/listeners/<id>/` with mode 0600; `certId` and custom
-  PEM are mutually exclusive and a `certId` must reference a managed certificate. The API never
-  returns PEM or private key material; `hasCertKey` reports whether certificate material was
-  configured (`certId` or custom PEM; `false` for an ephemeral certificate).
+- `certId`, `certPem`, `keyPem`, `hasCertKey`: server certificate material for `intercept: "https"`
+  and `intercept: "mysql-tls"` (identical rules and resolution order). Custom PEM pairs are stored
+  under `<data>/listeners/<id>/` with mode 0600; `certId` and custom PEM are mutually exclusive and
+  a `certId` must reference a managed certificate. The API never returns PEM or private key
+  material; `hasCertKey` reports whether certificate material was configured (`certId` or custom
+  PEM; `false` for an ephemeral certificate).
 
 TCP forwarding: on accept the listener resolves and connects to the upstream asynchronously with a
 5-second timeout. DNS/connect failures or a refused connection record an `error` session event,
@@ -426,6 +426,15 @@ With `sniff: true` on a forwarding TCP listener:
   EOF are discarded. Capture `host` is the request `Host` header (including any port), or the
   listener host when the header is missing; `url` is `http://<host><target>`. Parsing failures stop
   sniffing that direction without affecting forwarding.
+- Plain MySQL is detected from the **upstream** (s2c) first packet: a Protocol 10 greeting
+  (sequence byte 0, payload byte `0x0a`). Once detected, both directions are framed into MySQL
+  packets (3-byte little-endian length, sequence byte, payload) and fed to the conversation
+  parser. The authentication phase produces no capture; after the server answers the handshake
+  with OK/ERR, each completed `COM_QUERY`, `COM_STMT_PREPARE` or `COM_INIT_DB` response becomes a
+  `plain-mysql` capture (unfinished requests at EOF are dropped). First-packet classification
+  tolerates fragmentation, buffers at most 64 KiB per direction and treats overflow or unknown
+  bytes as `Other` (forwarded unchanged, no further parsing). Malformed MySQL stops parsing for
+  that connection without affecting forwarding.
 - Other protocols (binary or unknown) are forwarded unchanged and produce no capture or TLS event.
 
 HTTPS interception (`intercept: "https"`): on accept the listener terminates TLS with the client,
@@ -470,6 +479,47 @@ TLS behavior:
   plaintext is relayed normally without a capture, and parse failures never affect forwarding.
   With `sniff: false`, no captures are produced (traffic still logs plaintext).
 
+MySQL TLS interception (`intercept: "mysql-tls"`): certificate resolution, custom PEM storage,
+ephemeral certificate generation, validation failures and isolated-child IPC delivery are shared
+with HTTPS interception (see above). The connection flow is MySQL-specific:
+
+1. On accept the listener connects asynchronously to `forwardHost:forwardPort` (5-second
+   timeout) and reads the upstream MySQL greeting with a packet framer (10-second timeout). The
+   complete greeting packet is forwarded unchanged to the client and logged as raw `s2c`
+   plaintext traffic.
+2. The listener waits for the client's first complete MySQL packet. If it is an **SSLRequest**
+   (32-byte payload with `CLIENT_SSL` set):
+   - the exact SSLRequest packet bytes (4-byte header plus payload) are written unchanged to the
+     upstream TCP socket and logged as raw `c2s` plaintext traffic;
+   - a TLS 1.2/1.3 server handshake is started with the client using the resolved certificate
+     while a TLS 1.2/1.3 client handshake (SNI = `forwardHost` when it is a hostname, certificate
+     verification disabled / `VERIFY_NONE` because this is a local debugging proxy) is started
+     with the upstream. Any TLS ClientHello bytes that arrived coalesced in the same read right
+     after the SSLRequest are fed to the server TLS engine, not lost;
+   - once both handshakes complete, decrypted plaintext is relayed full-duplex with one
+     in-flight write per direction and the same 1 MiB queue bound as plain forwarding. A
+     `tls-ready` event is emitted when the client-side handshake succeeds.
+3. If the client's first packet is **not** an SSLRequest (plaintext MySQL client response), the
+   listener forwards it unchanged to the upstream and continues plaintext full-duplex relaying;
+   MySQL parsing still runs but captures use `category: "plain-mysql"`.
+4. A non-standard ClientHello sent directly to the port without an SSLRequest is rejected with a
+   session `error` event and the connection is closed; it is not forwarded.
+
+Capture, traffic and error semantics:
+
+- Greeting and SSLRequest are recorded as raw plaintext traffic/byte counters; after TLS is
+  established, traffic payloads (`c2s`/`s2c`), per-session `recv`/`send` events and
+  `receivedBytes`/`sentBytes` contain **decrypted plaintext**, never TLS ciphertext.
+- Authentication packets produce no capture; only completed SQL commands are stored. With
+  `sniff: true` the decrypted stream is parsed and captures use `category: "mysql-tls"` (or
+  `"plain-mysql"` for plaintext fallback). With `sniff: false` no captures are produced (traffic
+  still logs plaintext).
+- Client TLS handshake failures, upstream TLS handshake failures, timeouts (10 seconds) and
+  invalid/garbage MySQL packets record a session `error` event with a readable `mysql`/`tls`
+  reason, close both sides and leave the listener `listening`. Upstream connect failures follow
+  the ordinary forwarding rules. Stopping, removing or patching the listener closes all active
+  sessions including TLS sessions.
+
 UDP forwarding: each client address gets its own upstream UDP socket (resolved asynchronously).
 Client datagrams are forwarded upstream and upstream replies return to the original client.
 Datagrams still emit `datagram` events on receipt and `sent` events when a reply is delivered;
@@ -490,7 +540,8 @@ Capture API:
   ordered newest-first by `seq`; `total` is the number of matching entries before pagination and
   `captures` omits request/response headers and bodies. `firstSeq` is the oldest retained entry
   sequence (0 when empty); `nextSeq` is the newest assigned sequence (0 when empty or cleared). `q` is a case-insensitive substring search
-  over summary, URL, host, path, method, headers and bodies. `category` must be empty or one of
+  over summary, URL, SQL, host, path, method, command, database, error message, columns, headers
+  and bodies. `category` must be empty or one of
   `https`, `mysql-tls`, `plain-http`, `plain-mysql`; any other value returns HTTP 400
   `unknown capture category`. `categories` always reports all four counters. Entries are evicted
   oldest-first when serialized bytes exceed `cacheLimitBytes` or entries exceed 5000.

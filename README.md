@@ -56,7 +56,7 @@ Most tools stop at request/response. uvscope is built around the whole handshake
 | Backend WebSocket headers, subprotocols, frames, ping/pong, close codes | Stable |
 | One-shot TCP and UDP probes (text / hex) | Stable |
 | Persistent TCP sessions with repeated sends and event logs | Stable |
-| TCP / UDP server listeners with sessions, datagrams, replies, forwarding, optional TLS/HTTP sniffing, HTTPS interception (custom or ephemeral certificates), traffic ring and capture cache | Stable |
+| TCP / UDP server listeners with sessions, datagrams, replies, forwarding, optional TLS/HTTP/MySQL sniffing, HTTPS and MySQL-TLS interception (custom, certified or ephemeral certificates), traffic ring and capture cache | Stable |
 | SOCKS5 client for HTTP/TCP/UDP with authentication and error classification | Stable |
 | SOCKS5 server (CONNECT / BIND / UDP ASSOCIATE) with authentication and session logs | Stable |
 | Named address groups (built-in mainland / overseas / loopback, custom CIDR sets) and first-match routing rules shared by the proxy clients | Stable |

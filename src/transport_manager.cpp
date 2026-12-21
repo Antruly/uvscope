@@ -179,7 +179,8 @@ struct TransportManager::Impl {
   };
 
   struct ForwardSession {
-    enum class TlsPhase { None, ClientHandshake, UpstreamConnect, UpstreamHandshake, Ready };
+    enum class TlsPhase { None, ClientHandshake, UpstreamConnect, UpstreamHandshake, Ready,
+                          MysqlWaitGreeting, MysqlWaitClient, MysqlTlsHandshake };
 
     std::string listener_id;
     std::string session_id;
@@ -215,7 +216,7 @@ struct TransportManager::Impl {
     std::unique_ptr<MysqlConversationParser> mysql_parser;
     std::string mysql_category = "plain-mysql";
     bool mysql_failed = false;
-    // HTTPS interception state (loop thread only).
+    // HTTPS / MySQL-TLS interception state (loop thread only).
     SSL_CTX* server_ctx = nullptr;
     SSL_CTX* upstream_ctx_ssl = nullptr;
     TlsEndpoint client_tls;    // server role, faces the accepted client
@@ -224,6 +225,12 @@ struct TransportManager::Impl {
     TlsClientHelloParser client_hello;
     bool client_hello_done = false;
     std::string client_sni;
+    // MySQL TLS interception / plaintext fallback state.
+    bool intercept_mysql = false;
+    bool mysql_tls_active = false;
+    bool mysql_plain = false;
+    std::string mysql_upstream_raw;
+    std::string mysql_client_raw;
   };
 
   struct ForwardUpstreamCtx {
@@ -867,7 +874,7 @@ struct TransportManager::Impl {
     if (config.transport == "tcp") {
       SSL_CTX* server_ctx = nullptr;
       SSL_CTX* client_ctx = nullptr;
-      if (config.intercept == "https") {
+      if (config.intercept == "https" || config.intercept == "mysql-tls") {
         if (runtime_cert.empty() || runtime_key.empty()) {
           mark_listener_error(id, "certificate material is unavailable; restart the listener");
           return;
@@ -1044,6 +1051,7 @@ struct TransportManager::Impl {
     bool forwarding = false;
     bool sniff = false;
     bool intercept_https = false;
+    bool intercept_mysql = false;
     SSL_CTX* server_ctx = nullptr;
     SSL_CTX* upstream_tls_ctx = nullptr;
     std::string forward_host;
@@ -1059,6 +1067,7 @@ struct TransportManager::Impl {
       forwarding = !listener->config.forward_host.empty();
       sniff = listener->config.sniff;
       intercept_https = listener->config.intercept == "https";
+      intercept_mysql = listener->config.intercept == "mysql-tls";
       server_ctx = listener->tls_server_ctx;
       upstream_tls_ctx = listener->tls_client_ctx;
       forward_host = listener->config.forward_host;
@@ -1108,7 +1117,7 @@ struct TransportManager::Impl {
     if (forwarding) {
       start_forward(listener_id, session_id, client, forward_host, forward_port,
                     fallback_host, sniff, intercept_https, server_ctx,
-                    upstream_tls_ctx);
+                    upstream_tls_ctx, intercept_mysql);
     }
   }
 
@@ -1674,7 +1683,6 @@ struct TransportManager::Impl {
     // MySQL servers speak first: a server greeting is a packet whose payload
     // starts with protocol version 10 (0x0a) and whose sequence byte is 0.
     if (fs->pending_s2c.size() >= 5 &&
-        static_cast<unsigned char>(fs->pending_s2c[3]) == 0 &&
         static_cast<unsigned char>(fs->pending_s2c[4]) == 0x0a) {
       const std::size_t greeting_len =
           static_cast<std::size_t>(static_cast<unsigned char>(fs->pending_s2c[0])) |
@@ -1749,10 +1757,228 @@ struct TransportManager::Impl {
     }
   }
 
+
+  // ---- MySQL TLS interception helpers -------------------------------------
+
+  void record_mysql_raw_traffic(const std::shared_ptr<ForwardSession>& fs,
+                                bool from_client, const std::string& bytes) {
+    if (!fs || bytes.empty()) return;
+    std::lock_guard<std::mutex> lock(state_mutex);
+    auto listener = listener_locked(fs->listener_id);
+    if (!listener) return;
+    auto it = listener->sessions.find(fs->session_id);
+    if (it == listener->sessions.end()) return;
+    Accepted& session = *it->second;
+    if (from_client) {
+      session.received_bytes += bytes.size();
+      listener->received_bytes += bytes.size();
+      accepted_event_locked(session,
+                            {{"type", "recv"}, {"payload", bytes_json(bytes)}});
+      listener->traffic.add(fs->session_id, "c2s", bytes);
+    } else {
+      session.sent_bytes += bytes.size();
+      listener->sent_bytes += bytes.size();
+      accepted_event_locked(session,
+                            {{"type", "send"}, {"payload", bytes_json(bytes)}});
+      listener->traffic.add(fs->session_id, "s2c", bytes);
+    }
+  }
+
+  void on_mysql_greeting_write(const std::shared_ptr<ForwardSession>& fs,
+                               int status) {
+    if (!fs || fs->closed) return;
+    fs->client_tls.socket_writing = false;
+    if (status != 0) {
+      finish_forward_session(fs,
+                             "client write failed: " + uv_error_string(status),
+                             "write failed");
+      return;
+    }
+    if (fs->mysql_tls_active && fs->client_tls.ssl != nullptr) {
+      flush_tls_output(fs, false);
+      if (fs->closed) return;
+      if (!fs->client_tls.handshake_done && !fs->client_tls.socket_writing) {
+        drive_client_tls(fs);
+      }
+    }
+  }
+
+  void write_mysql_greeting_to_client(const std::shared_ptr<ForwardSession>& fs,
+                                      const std::string& bytes) {
+    if (!fs || fs->closed || bytes.empty()) return;
+    if (fs->client == nullptr) return;
+    fs->client_tls.write_buf = bytes;
+    fs->client_tls.socket_writing = true;
+    const int rc = fs->client->write(
+        fs->client_tls.write_buf.data(), fs->client_tls.write_buf.size(),
+        [this, fs](int status) { on_mysql_greeting_write(fs, status); });
+    if (rc != 0) {
+      fs->client_tls.socket_writing = false;
+      finish_forward_session(fs,
+                             "client write failed: " + uv_error_string(rc),
+                             "write failed");
+    }
+  }
+
+  void on_mysql_sslrequest_write(const std::shared_ptr<ForwardSession>& fs,
+                                 int status) {
+    if (!fs || fs->closed) return;
+    fs->upstream_tls.socket_writing = false;
+    if (status != 0) {
+      finish_forward_session(fs,
+                             "upstream write failed: " + uv_error_string(status),
+                             "write failed");
+      return;
+    }
+    fs->upstream_tls.write_buf.clear();
+    if (fs->upstream_tls.ssl != nullptr && !fs->upstream_tls.handshake_done) {
+      drive_upstream_tls(fs);
+    }
+  }
+
+  static void mysql_sslrequest_write_cb(uv_write_t* req, int status) {
+    auto* ctx = static_cast<ForwardUpstreamCtx*>(req->data);
+    if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
+    ctx->impl->on_mysql_sslrequest_write(ctx->session, status);
+  }
+
+  void send_mysql_sslrequest_upstream(const std::shared_ptr<ForwardSession>& fs,
+                                      const std::string& raw_packet) {
+    if (!fs || fs->closed) return;
+    if (!fs->upstream_connected || fs->upstream_handle == nullptr ||
+        fs->upstream_ctx == nullptr) {
+      finish_forward_session(fs, "upstream connection is unavailable",
+                             "upstream connection is unavailable");
+      return;
+    }
+    fs->upstream_tls.write_buf = raw_packet;
+    fs->upstream_tls.socket_writing = true;
+    uv_buf_t buf = uv_buf_init(const_cast<char*>(fs->upstream_tls.write_buf.data()),
+                               static_cast<unsigned int>(
+                                   fs->upstream_tls.write_buf.size()));
+    fs->upstream_ctx->write_req.data = fs->upstream_ctx;
+    const int rc = uv_write(&fs->upstream_ctx->write_req,
+                            reinterpret_cast<uv_stream_t*>(fs->upstream_handle),
+                            &buf, 1, &Impl::mysql_sslrequest_write_cb);
+    if (rc != 0) {
+      fs->upstream_tls.socket_writing = false;
+      finish_forward_session(fs,
+                             "upstream write failed: " + uv_error_string(rc),
+                             "write failed");
+    }
+  }
+
+  void forward_mysql_plain_c2s(const std::shared_ptr<ForwardSession>& fs,
+                               const std::string& bytes) {
+    if (!fs || fs->closed || bytes.empty()) return;
+    record_mysql_raw_traffic(fs, true, bytes);
+    feed_mysql_side(fs, true, bytes);
+    enqueue_forward_write(fs, true, bytes);
+  }
+
+  void process_mysql_client_buffer(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || fs->closed) return;
+    if (!fs->intercept_mysql || fs->mysql_tls_active || fs->mysql_plain) return;
+    if (fs->phase != ForwardSession::TlsPhase::MysqlWaitClient) return;
+    if (fs->mysql_client_raw.empty()) return;
+    // A client that speaks TLS without sending an SSLRequest first is
+    // non-standard for MySQL; close it explicitly instead of stalling.
+    if (fs->mysql_client_raw.size() >= 2 &&
+        static_cast<unsigned char>(fs->mysql_client_raw[0]) == 0x16 &&
+        static_cast<unsigned char>(fs->mysql_client_raw[1]) == 0x03) {
+      finish_forward_session(fs, "client sent TLS before mysql SSLRequest",
+                             "mysql handshake failed");
+      return;
+    }
+    MysqlPacket packet;
+    std::string raw_packet;
+    const auto status = extract_mysql_packet(&fs->mysql_client_raw, &packet,
+                                             &raw_packet, kMaxSniffPendingBytes);
+    if (status == MysqlExtractStatus::NeedMore) return;
+    if (status == MysqlExtractStatus::Error) {
+      finish_forward_session(fs, "invalid mysql client packet",
+                             "mysql handshake failed");
+      return;
+    }
+    if (is_ssl_request(packet.payload)) {
+      record_mysql_raw_traffic(fs, true, raw_packet);
+      feed_mysql_side(fs, true, raw_packet);
+      const bool client_write_pending = fs->client_tls.socket_writing;
+      std::string tls_error;
+      if (!create_memory_ssl(fs->server_ctx, true, &fs->client_tls, &tls_error)) {
+        finish_forward_session(
+            fs,
+            "client tls setup failed: " +
+                (tls_error.empty() ? std::string("TLS context unavailable")
+                                   : tls_error),
+            "tls setup failed");
+        return;
+      }
+      fs->client_tls.socket_writing = client_write_pending;
+      if (!create_memory_ssl(fs->upstream_ctx_ssl, false, &fs->upstream_tls,
+                             &tls_error)) {
+        finish_forward_session(
+            fs,
+            "upstream tls setup failed: " +
+                (tls_error.empty() ? std::string("TLS context unavailable")
+                                   : tls_error),
+            "upstream tls setup failed");
+        return;
+      }
+      fs->mysql_tls_active = true;
+      fs->phase = ForwardSession::TlsPhase::MysqlTlsHandshake;
+      reset_forward_timer(fs, kTlsHandshakeTimeoutMs);
+      send_mysql_sslrequest_upstream(fs, raw_packet);
+      if (fs->closed) return;
+      std::string leftover = std::move(fs->mysql_client_raw);
+      fs->mysql_client_raw.clear();
+      if (!leftover.empty()) {
+        // The client may have coalesced its TLS ClientHello right behind the
+        // SSLRequest packet; those bytes belong to the server TLS engine.
+        on_tls_ciphertext(fs, true, leftover);
+      }
+      return;
+    }
+    // Plaintext MySQL fallback: no TLS requested by the client.
+    fs->mysql_plain = true;
+    fs->mysql_category = "plain-mysql";
+    fs->phase = ForwardSession::TlsPhase::Ready;
+    close_forward_timer(fs);
+    forward_mysql_plain_c2s(fs, raw_packet);
+    if (fs->closed) return;
+    if (!fs->mysql_client_raw.empty()) {
+      std::string leftover = std::move(fs->mysql_client_raw);
+      fs->mysql_client_raw.clear();
+      forward_mysql_plain_c2s(fs, leftover);
+    }
+  }
+
+  void handle_mysql_client_data(const std::shared_ptr<ForwardSession>& fs,
+                                const std::string& bytes) {
+    if (!fs || fs->closed || bytes.empty()) return;
+    if (fs->mysql_tls_active) {
+      on_tls_ciphertext(fs, true, bytes);
+      return;
+    }
+    if (fs->mysql_plain) {
+      forward_mysql_plain_c2s(fs, bytes);
+      return;
+    }
+    fs->mysql_client_raw.append(bytes);
+    if (fs->mysql_client_raw.size() > 2 * kMaxSniffPendingBytes) {
+      finish_forward_session(fs, "mysql client packet too large",
+                             "mysql handshake failed");
+      return;
+    }
+    if (fs->phase == ForwardSession::TlsPhase::MysqlWaitClient) {
+      process_mysql_client_buffer(fs);
+    }
+  }
+
   void pump_forward_write(const std::shared_ptr<ForwardSession>& fs,
                           bool to_upstream) {
     if (!fs || fs->closed) return;
-    if (fs->intercept_https) {
+    if (fs->intercept_https || (fs->intercept_mysql && fs->mysql_tls_active)) {
       pump_tls_forward_write(fs, to_upstream);
       return;
     }
@@ -2066,7 +2292,9 @@ struct TransportManager::Impl {
         }
       }
     }
-    if (from_client) {
+    if (fs->intercept_mysql) {
+      feed_mysql_side(fs, from_client, bytes);
+    } else if (from_client) {
       sniff_https_c2s(fs, bytes);
     } else {
       sniff_https_s2c(fs, bytes);
@@ -2091,7 +2319,13 @@ struct TransportManager::Impl {
           reset_forward_timer(fs, kForwardConnectTimeoutMs);
           begin_upstream_resolve(fs);
           if (fs->closed) return;
+        } else if (fs->phase == ForwardSession::TlsPhase::MysqlTlsHandshake &&
+                   fs->upstream_tls.handshake_done) {
+          fs->phase = ForwardSession::TlsPhase::Ready;
+          close_forward_timer(fs);
         }
+        pump_tls_forward_write(fs, true);
+        pump_tls_forward_write(fs, false);
       } else {
         const int err = SSL_get_error(ep.ssl, rc);
         if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
@@ -2159,6 +2393,10 @@ struct TransportManager::Impl {
       if (rc == 1) {
         ep.handshake_done = true;
         if (fs->phase == ForwardSession::TlsPhase::UpstreamHandshake) {
+          fs->phase = ForwardSession::TlsPhase::Ready;
+          close_forward_timer(fs);
+        } else if (fs->phase == ForwardSession::TlsPhase::MysqlTlsHandshake &&
+                   fs->client_tls.handshake_done) {
           fs->phase = ForwardSession::TlsPhase::Ready;
           close_forward_timer(fs);
         }
@@ -2401,7 +2639,7 @@ struct TransportManager::Impl {
       return;
     }
     fs->upstream_connected = true;
-    if (!fs->intercept_https) {
+    if (!fs->intercept_https && !fs->intercept_mysql) {
       close_forward_timer(fs);
     }
     if (fs->upstream_handle == nullptr) {
@@ -2448,6 +2686,11 @@ struct TransportManager::Impl {
                              "upstream read start failed");
       return;
     }
+    if (fs->intercept_mysql) {
+      fs->phase = ForwardSession::TlsPhase::MysqlWaitGreeting;
+      reset_forward_timer(fs, kTlsHandshakeTimeoutMs);
+      return;
+    }
     pump_forward_write(fs, true);
   }
 
@@ -2474,6 +2717,42 @@ struct TransportManager::Impl {
   void on_upstream_data(const std::shared_ptr<ForwardSession>& fs,
                         const std::string& bytes) {
     if (!fs || fs->closed || bytes.empty()) return;
+    if (fs->intercept_mysql && !fs->mysql_tls_active && !fs->mysql_plain) {
+      if (fs->phase != ForwardSession::TlsPhase::MysqlWaitGreeting) return;
+      fs->mysql_upstream_raw.append(bytes);
+      MysqlPacket packet;
+      std::string raw_packet;
+      const auto status = extract_mysql_packet(&fs->mysql_upstream_raw, &packet,
+                                               &raw_packet, kMaxSniffPendingBytes);
+      if (status == MysqlExtractStatus::Error) {
+        finish_forward_session(fs, "mysql greeting packet is invalid",
+                               "mysql handshake failed");
+        return;
+      }
+      if (status == MysqlExtractStatus::Packet) {
+        if (!looks_like_mysql_greeting(packet.payload)) {
+          finish_forward_session(fs, "upstream did not send a MySQL greeting",
+                                 "mysql handshake failed");
+          return;
+        }
+        fs->mysql_upstream_raw.clear();
+        record_mysql_raw_traffic(fs, false, raw_packet);
+        if (fs->sniff) {
+          begin_mysql_sniff(fs, "mysql-tls");
+          feed_mysql_side(fs, false, raw_packet);
+        }
+        write_mysql_greeting_to_client(fs, raw_packet);
+        if (fs->closed) return;
+        fs->phase = ForwardSession::TlsPhase::MysqlWaitClient;
+        reset_forward_timer(fs, kTlsHandshakeTimeoutMs);
+        process_mysql_client_buffer(fs);
+      }
+      return;
+    }
+    if (fs->intercept_mysql && fs->mysql_tls_active) {
+      on_tls_ciphertext(fs, false, bytes);
+      return;
+    }
     if (fs->intercept_https) {
       on_tls_ciphertext(fs, false, bytes);
       return;
@@ -2492,12 +2771,29 @@ struct TransportManager::Impl {
         }
       }
     }
-    sniff_s2c(fs, bytes);
+    if (fs->mysql_plain) {
+      feed_mysql_side(fs, false, bytes);
+    } else {
+      sniff_s2c(fs, bytes);
+    }
     enqueue_forward_write(fs, false, bytes);
   }
 
   void on_upstream_end(const std::shared_ptr<ForwardSession>& fs, int status) {
     if (!fs || fs->closed) return;
+    if (fs->intercept_mysql && status == UV_EOF) {
+      if (fs->phase == ForwardSession::TlsPhase::MysqlWaitGreeting) {
+        finish_forward_session(fs, "upstream closed before mysql greeting",
+                               "upstream closed");
+        return;
+      }
+      if (fs->upstream_tls.ssl != nullptr && !fs->upstream_tls.handshake_done &&
+          !fs->mysql_plain) {
+        finish_forward_session(fs, "upstream tls handshake failed: connection closed",
+                               "upstream tls handshake failed");
+        return;
+      }
+    }
     if (fs->intercept_https && status == UV_EOF &&
         !fs->upstream_tls.handshake_done) {
       finish_forward_session(fs, "upstream tls handshake failed: connection closed",
@@ -2517,7 +2813,7 @@ struct TransportManager::Impl {
     if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
     auto fs = ctx->session;
     if (fs->closed) return;
-    if (fs->intercept_https) {
+    if (fs->intercept_https || fs->intercept_mysql) {
       switch (fs->phase) {
         case ForwardSession::TlsPhase::ClientHandshake:
           ctx->impl->finish_forward_session(fs, "client tls handshake timed out",
@@ -2528,8 +2824,24 @@ struct TransportManager::Impl {
                                             "upstream connect timed out");
           break;
         case ForwardSession::TlsPhase::UpstreamHandshake:
-          ctx->impl->finish_forward_session(fs, "upstream tls handshake timed out",
-                                            "upstream tls handshake failed");
+          ctx->impl->finish_forward_session(
+              fs,
+              std::string(fs->intercept_mysql ? "mysql tls handshake timed out"
+                                              : "upstream tls handshake timed out"),
+              fs->intercept_mysql ? "tls handshake timed out"
+                                  : "upstream tls handshake failed");
+          break;
+        case ForwardSession::TlsPhase::MysqlWaitGreeting:
+          ctx->impl->finish_forward_session(fs, "mysql greeting timed out",
+                                            "mysql handshake timed out");
+          break;
+        case ForwardSession::TlsPhase::MysqlWaitClient:
+          ctx->impl->finish_forward_session(fs, "mysql client response timed out",
+                                            "mysql handshake timed out");
+          break;
+        case ForwardSession::TlsPhase::MysqlTlsHandshake:
+          ctx->impl->finish_forward_session(fs, "mysql tls handshake timed out",
+                                            "tls handshake timed out");
           break;
         default:
           break;
@@ -2638,7 +2950,8 @@ struct TransportManager::Impl {
                      uvcpp::uvcpp_tcp_client* client, const std::string& forward_host,
                      int forward_port, const std::string& fallback_host, bool sniff,
                      bool intercept_https = false, SSL_CTX* server_ctx = nullptr,
-                     SSL_CTX* upstream_tls_ctx = nullptr) {
+                     SSL_CTX* upstream_tls_ctx = nullptr,
+                     bool intercept_mysql = false) {
     auto fs = std::make_shared<ForwardSession>();
     fs->listener_id = listener_id;
     fs->session_id = session_id;
@@ -2648,6 +2961,7 @@ struct TransportManager::Impl {
     fs->fallback_host = fallback_host;
     fs->sniff = sniff;
     fs->intercept_https = intercept_https;
+    fs->intercept_mysql = intercept_mysql;
     fs->server_ctx = server_ctx;
     fs->upstream_ctx_ssl = upstream_tls_ctx;
     forward_sessions[session_id] = fs;
@@ -2663,6 +2977,13 @@ struct TransportManager::Impl {
       return;
     }
     fs->connect_timer = timer;
+    if (intercept_mysql) {
+      fs->phase = ForwardSession::TlsPhase::UpstreamConnect;
+      uv_timer_start(timer, &Impl::forward_connect_timer_cb,
+                     static_cast<std::uint64_t>(kForwardConnectTimeoutMs), 0);
+      begin_upstream_resolve(fs);
+      return;
+    }
     if (intercept_https) {
       fs->phase = ForwardSession::TlsPhase::ClientHandshake;
       uv_timer_start(timer, &Impl::forward_connect_timer_cb,
@@ -2690,6 +3011,10 @@ struct TransportManager::Impl {
     if (result.event == uvcpp::net_read_event::DATA) {
       if (result.data == nullptr || result.size == 0) return;
       const std::string bytes(result.data, result.size);
+      if (fs->intercept_mysql) {
+        handle_mysql_client_data(fs, bytes);
+        return;
+      }
       if (fs->intercept_https) {
         on_tls_ciphertext(fs, true, bytes);
         return;
@@ -2708,7 +3033,11 @@ struct TransportManager::Impl {
           }
         }
       }
-      sniff_c2s(fs, bytes);
+      if (fs->mysql_plain) {
+        feed_mysql_side(fs, true, bytes);
+      } else {
+        sniff_c2s(fs, bytes);
+      }
       enqueue_forward_write(fs, true, bytes);
       return;
     }
@@ -3532,7 +3861,8 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
     config = listener->config;
-    if (!config.intercept.empty() && config.intercept != "https") {
+    if (!config.intercept.empty() && config.intercept != "https" &&
+        config.intercept != "mysql-tls") {
       immediate_error = "intercept mode not implemented yet";
     } else {
       std::string validation_error;
@@ -3548,7 +3878,7 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
   if (!immediate_error.empty()) return fail_start(immediate_error);
 
   ListenerConfig launch_config = config;
-  if (config.intercept == "https") {
+  if (config.intercept == "https" || config.intercept == "mysql-tls") {
     ResolvedCertificate resolved;
     std::string cert_error;
     if (!resolve_certificate(config.cert_id, config.cert_pem, config.key_pem,
