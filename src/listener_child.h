@@ -36,6 +36,15 @@ class ListenerChildService {
             int peer_port, const std::string& payload,
             const std::string& encoding, std::string* error);
   bool close_session(const std::string& session_id, std::string* error);
+  nlohmann::json traffic(std::uint64_t after, int limit, std::string* error) const;
+  bool clear_traffic(std::string* error) const;
+  nlohmann::json captures(const std::string& category, const std::string& q,
+                          int limit, int offset, std::string* error) const;
+  nlohmann::json capture(const std::string& cid, std::string* error) const;
+  nlohmann::json capture_export(const std::string& cid,
+                                const std::string& format,
+                                std::string* error) const;
+  bool clear_captures(std::string* error) const;
   int pid() const;
 
  private:

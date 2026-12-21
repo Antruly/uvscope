@@ -156,6 +156,64 @@ int run_listener_child(const std::string& endpoint) {
           const bool ok = manager.listener_close_session(
               listener_id, message.value("sessionId", std::string()), &error);
           reply({{"type", "result"}, {"ok", ok}, {"error", error}});
+        } else if (type == "traffic") {
+          const auto result = manager.listener_traffic(
+              listener_id, message.value("after", std::uint64_t{0}),
+              message.value("limit", 200));
+          reply({{"type", "result"},
+                 {"ok", result.value("ok", false)},
+                 {"error", result.value("error", std::string())},
+                 {"events", result.value("events", nlohmann::json::array())},
+                 {"firstSeq", result.value("firstSeq", std::uint64_t{0})},
+                 {"nextSeq", result.value("nextSeq", std::uint64_t{0})}});
+        } else if (type == "clear-traffic") {
+          std::string error;
+          const bool ok = manager.listener_clear_traffic(listener_id, &error);
+          reply({{"type", "result"}, {"ok", ok}, {"error", error}});
+        } else if (type == "captures") {
+          const auto result = manager.listener_captures(
+              listener_id, message.value("category", std::string()),
+              message.value("q", std::string()), message.value("limit", 100),
+              message.value("offset", 0));
+          nlohmann::json response = {{"type", "result"},
+                                     {"ok", result.value("ok", false)},
+                                     {"error", result.value("error", std::string())}};
+          for (const char* key : {"captures", "total", "totalBytes", "limitBytes",
+                                  "categories", "firstSeq", "nextSeq"}) {
+            if (result.contains(key)) response[key] = result[key];
+          }
+          reply(response);
+        } else if (type == "capture") {
+          const auto result = manager.listener_capture(
+              listener_id, message.value("id", std::string()));
+          if (!result.value("ok", false)) {
+            reply({{"type", "result"},
+                   {"ok", false},
+                   {"error", result.value("error", std::string("capture not found"))}});
+          } else {
+            reply({{"type", "result"},
+                   {"ok", true},
+                   {"capture", result.value("capture", nlohmann::json::object())}});
+          }
+        } else if (type == "capture-export") {
+          const auto result = manager.listener_capture_export(
+              listener_id, message.value("id", std::string()),
+              message.value("format", std::string("json")));
+          if (!result.value("ok", false)) {
+            reply({{"type", "result"},
+                   {"ok", false},
+                   {"error", result.value("error", std::string("capture export failed"))}});
+          } else {
+            reply({{"type", "result"},
+                   {"ok", true},
+                   {"body", result.value("body", std::string())},
+                   {"contentType", result.value("contentType", std::string())},
+                   {"filename", result.value("filename", std::string())}});
+          }
+        } else if (type == "clear-captures") {
+          std::string error;
+          const bool ok = manager.listener_clear_captures(listener_id, &error);
+          reply({{"type", "result"}, {"ok", ok}, {"error", error}});
         } else if (type == "stop") {
           telemetry.started = false;
           if (!listener_id.empty()) {
@@ -693,6 +751,67 @@ bool ListenerChildService::close_session(const std::string& session_id,
   if (!result.is_object()) return false;
   if (!result.value("ok", false)) {
     if (error) *error = result.value("error", std::string("listener close failed"));
+    return false;
+  }
+  return true;
+}
+
+nlohmann::json ListenerChildService::traffic(std::uint64_t after, int limit,
+                                            std::string* error) const {
+  const auto result = impl_->request(
+      {{"type", "traffic"}, {"after", after}, {"limit", limit}}, 5000, error);
+  if (!result.is_object()) return {};
+  return result;
+}
+
+bool ListenerChildService::clear_traffic(std::string* error) const {
+  const auto result =
+      impl_->request({{"type", "clear-traffic"}}, 5000, error);
+  if (!result.is_object()) return false;
+  if (!result.value("ok", false)) {
+    if (error) *error = result.value("error", std::string("listener clear traffic failed"));
+    return false;
+  }
+  return true;
+}
+
+nlohmann::json ListenerChildService::captures(const std::string& category,
+                                             const std::string& q, int limit,
+                                             int offset, std::string* error) const {
+  const auto result = impl_->request(
+      {{"type", "captures"},
+       {"category", category},
+       {"q", q},
+       {"limit", limit},
+       {"offset", offset}},
+      5000, error);
+  if (!result.is_object()) return {};
+  return result;
+}
+
+nlohmann::json ListenerChildService::capture(const std::string& cid,
+                                            std::string* error) const {
+  const auto result =
+      impl_->request({{"type", "capture"}, {"id", cid}}, 5000, error);
+  if (!result.is_object()) return {};
+  return result;
+}
+
+nlohmann::json ListenerChildService::capture_export(const std::string& cid,
+                                                   const std::string& format,
+                                                   std::string* error) const {
+  const auto result = impl_->request(
+      {{"type", "capture-export"}, {"id", cid}, {"format", format}}, 5000, error);
+  if (!result.is_object()) return {};
+  return result;
+}
+
+bool ListenerChildService::clear_captures(std::string* error) const {
+  const auto result =
+      impl_->request({{"type", "clear-captures"}}, 5000, error);
+  if (!result.is_object()) return false;
+  if (!result.value("ok", false)) {
+    if (error) *error = result.value("error", std::string("listener clear captures failed"));
     return false;
   }
   return true;

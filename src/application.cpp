@@ -2129,6 +2129,203 @@ void Application::register_debug_routes() {
              send_json(resp, 200, {{"ok", true}});
            });
 
+  app_.get("/api/transport/listeners/:id/traffic",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             if (!id) {
+               send_error(resp, 404, "listener not found", "not_found");
+               return;
+             }
+             std::uint64_t after = 0;
+             if (const std::string* value = req.query("after")) {
+               after = std::strtoull(value->c_str(), nullptr, 10);
+             }
+             int limit = 200;
+             if (const std::string* value = req.query("limit")) {
+               limit = std::atoi(value->c_str());
+             }
+             const auto result = transport_->listener_traffic(*id, after, limit);
+             if (!result.value("ok", false)) {
+               send_error(resp, 404,
+                          result.value("error", std::string("listener not found")),
+                          "not_found");
+               return;
+             }
+             send_json(resp, 200, result);
+           });
+
+  app_.del("/api/transport/listeners/:id/traffic",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             std::string error;
+             if (!id || !transport_->listener_clear_traffic(*id, &error)) {
+               const bool not_found = error == "listener not found";
+               send_error(resp, not_found ? 404 : 400,
+                          error.empty() ? "listener not found" : error,
+                          not_found ? "not_found" : "traffic_failed");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.get("/api/transport/listeners/:id/captures",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             if (!id) {
+               send_error(resp, 404, "listener not found", "not_found");
+               return;
+             }
+             std::string category;
+             if (const std::string* value = req.query("category")) {
+               category = lower(trim(*value));
+             }
+             if (!category.empty() && category != "https" && category != "mysql-tls" &&
+                 category != "plain-http" && category != "plain-mysql") {
+               send_error(resp, 400, "unknown capture category", "bad_request");
+               return;
+             }
+             std::string q;
+             if (const std::string* value = req.query("q")) q = *value;
+             int limit = 100;
+             if (const std::string* value = req.query("limit")) {
+               limit = std::atoi(value->c_str());
+             }
+             int offset = 0;
+             if (const std::string* value = req.query("offset")) {
+               offset = std::atoi(value->c_str());
+             }
+             const auto result =
+                 transport_->listener_captures(*id, category, q, limit, offset);
+             if (!result.value("ok", false)) {
+               send_error(resp, 404,
+                          result.value("error", std::string("listener not found")),
+                          "not_found");
+               return;
+             }
+             send_json(resp, 200, result);
+           });
+
+  app_.del("/api/transport/listeners/:id/captures",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             std::string error;
+             if (!id || !transport_->listener_clear_captures(*id, &error)) {
+               const bool not_found = error == "listener not found";
+               send_error(resp, not_found ? 404 : 400,
+                          error.empty() ? "listener not found" : error,
+                          not_found ? "not_found" : "captures_failed");
+               return;
+             }
+             send_json(resp, 200, {{"ok", true}});
+           });
+
+  app_.get("/api/transport/listeners/:id/captures/:cid/export",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             const std::string* cid = req.param("cid");
+             if (!id || !cid) {
+               send_error(resp, 404, "capture not found", "not_found");
+               return;
+             }
+             std::string format = "json";
+             if (const std::string* value = req.query("format")) {
+               format = lower(trim(*value));
+               if (format.empty()) format = "json";
+             }
+             if (format != "json" && format != "text") {
+               send_error(resp, 400, "unsupported capture export format", "bad_request");
+               return;
+             }
+             const auto result =
+                 transport_->listener_capture_export(*id, *cid, format);
+             if (!result.value("ok", false)) {
+               const std::string error =
+                   result.value("error", std::string("capture not found"));
+               const std::string code = result.value("code", std::string());
+               const bool not_found =
+                   code == "not_found" || error == "listener not found" ||
+                   error == "capture not found";
+               send_error(resp, not_found ? 404 : 400, error,
+                          not_found ? "not_found" : "export_failed");
+               return;
+             }
+             const std::string filename =
+                 result.value("filename", std::string("uvscope-capture.json"));
+             resp.status(200)
+                 .set_header("cache-control", "no-store")
+                 .set_header("content-type",
+                             result.value("contentType",
+                                          std::string("application/json; charset=utf-8")))
+                 .set_header("content-disposition",
+                             "attachment; filename=\"" + filename + "\"")
+                 .body(result.value("body", std::string()));
+             resp.end();
+           });
+
+  app_.get("/api/transport/listeners/:id/captures/:cid",
+           [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,
+                  uvcpp::uvcpp_web_next) {
+             const auto principal = auth_.require_module(req, resp, "tcpudp", "debug");
+             if (!principal) return;
+             if (!transport_ || !transport_->available()) {
+               send_error(resp, 503, "transport listeners are unavailable", "unavailable");
+               return;
+             }
+             const std::string* id = req.param("id");
+             const std::string* cid = req.param("cid");
+             if (!id || !cid) {
+               send_error(resp, 404, "capture not found", "not_found");
+               return;
+             }
+             const auto result = transport_->listener_capture(*id, *cid);
+             if (!result.value("ok", false)) {
+               const std::string error =
+                   result.value("error", std::string("capture not found"));
+               const bool not_found =
+                   result.value("code", std::string()) == "not_found" ||
+                   error == "listener not found" || error == "capture not found";
+               send_error(resp, not_found ? 404 : 400, error,
+                          not_found ? "not_found" : "capture_failed");
+               return;
+             }
+             send_json(resp, 200, result);
+           });
+
   app_.post("/api/tls/inspect", [this](uvcpp::uvcpp_web_request& req,
                                        uvcpp::uvcpp_web_response& resp,
                                        uvcpp::uvcpp_web_next) {

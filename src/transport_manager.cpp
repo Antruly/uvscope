@@ -150,6 +150,7 @@ struct TransportManager::Impl {
 
   struct ResolveCtx;
   struct UdpResolveCtx;
+  struct ForwardUpstreamCtx;
 
   struct ForwardWriteQueue {
     std::deque<std::string> items;
@@ -166,8 +167,9 @@ struct TransportManager::Impl {
     int forward_port = 0;
     std::string fallback_host;
     bool sniff = false;
-    uvcpp::uvcpp_tcp_client* client = nullptr;    // accepted; owned by the server
-    uvcpp::uvcpp_tcp_client* upstream = nullptr;  // owned by us until closed
+    uvcpp::uvcpp_tcp_client* client = nullptr;  // accepted; owned by the server
+    uv_tcp_t* upstream_handle = nullptr;        // raw libuv handle on this loop
+    ForwardUpstreamCtx* upstream_ctx = nullptr;
     bool upstream_connected = false;
     bool closed = false;
     uv_timer_t* connect_timer = nullptr;
@@ -186,6 +188,13 @@ struct TransportManager::Impl {
     bool req_failed = false;
     bool resp_failed = false;
     Http1ExchangeTracker tracker;
+  };
+
+  struct ForwardUpstreamCtx {
+    Impl* impl = nullptr;
+    std::shared_ptr<ForwardSession> session;
+    uv_connect_t connect_req{};
+    uv_write_t write_req{};
   };
 
   struct ResolveCtx {
@@ -300,7 +309,6 @@ struct TransportManager::Impl {
   std::vector<uvcpp::uvcpp_tcp_client*> retired;
   std::vector<uvcpp::uvcpp_tcp_server*> retired_servers;
   std::map<std::string, std::shared_ptr<ForwardSession>> forward_sessions;
-  std::vector<uvcpp::uvcpp_tcp_client*> retired_forward_clients;
 
   uv_loop_t* loop_uv() const {
     return loop == nullptr ? nullptr : reinterpret_cast<uv_loop_t*>(loop->get_handle());
@@ -1485,19 +1493,32 @@ struct TransportManager::Impl {
     if (!fs || fs->closed) return;
     ForwardWriteQueue& queue = to_upstream ? fs->c2s : fs->s2c;
     if (queue.writing || queue.items.empty()) return;
-    uvcpp::uvcpp_tcp_client* target = to_upstream ? fs->upstream : fs->client;
-    if (target == nullptr) return;
-    if (to_upstream && !fs->upstream_connected) return;
+    if (to_upstream) {
+      if (!fs->upstream_connected || fs->upstream_handle == nullptr ||
+          fs->upstream_ctx == nullptr) {
+        return;
+      }
+    } else if (fs->client == nullptr) {
+      return;
+    }
     queue.current = std::move(queue.items.front());
     queue.items.pop_front();
     queue.writing = true;
-    const std::size_t size = queue.current.size();
     update_forward_queue_stats(fs);
-    const int rc = target->write(
-        queue.current.data(), queue.current.size(),
-        [this, fs, to_upstream, size](int status) {
-          on_forward_write(fs, to_upstream, size, status);
-        });
+    int rc = 0;
+    if (to_upstream) {
+      uv_buf_t buf = uv_buf_init(const_cast<char*>(queue.current.data()),
+                                 static_cast<unsigned int>(queue.current.size()));
+      fs->upstream_ctx->write_req.data = fs->upstream_ctx;
+      rc = uv_write(&fs->upstream_ctx->write_req,
+                    reinterpret_cast<uv_stream_t*>(fs->upstream_handle), &buf, 1,
+                    &Impl::forward_tcp_write_cb);
+    } else {
+      rc = fs->client->write(queue.current.data(), queue.current.size(),
+                             [this, fs](int status) {
+                               on_forward_write(fs, false, status);
+                             });
+    }
     if (rc != 0) {
       queue.writing = false;
       finish_forward_session(
@@ -1508,10 +1529,17 @@ struct TransportManager::Impl {
     }
   }
 
+  static void forward_tcp_write_cb(uv_write_t* req, int status) {
+    auto* ctx = static_cast<ForwardUpstreamCtx*>(req->data);
+    if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
+    ctx->impl->on_forward_write(ctx->session, true, status);
+  }
+
   void on_forward_write(const std::shared_ptr<ForwardSession>& fs,
-                        bool to_upstream, std::size_t size, int status) {
+                        bool to_upstream, int status) {
     if (!fs) return;
     ForwardWriteQueue& queue = to_upstream ? fs->c2s : fs->s2c;
+    const std::size_t size = queue.current.size();
     queue.writing = false;
     queue.current.clear();
     if (queue.pending_bytes >= size) {
@@ -1546,7 +1574,8 @@ struct TransportManager::Impl {
 
   void finish_forward_session(const std::shared_ptr<ForwardSession>& fs,
                               const std::string& error_message,
-                              const std::string& reason) {
+                              const std::string& reason,
+                              bool close_client = true) {
     if (!fs || fs->closed) return;
     fs->closed = true;
     if (fs->resp_parser && !fs->resp_failed) {
@@ -1563,18 +1592,11 @@ struct TransportManager::Impl {
       fs->resolve_req = nullptr;
       fs->resolve_ctx = nullptr;
     }
-    if (fs->upstream != nullptr) {
-      uvcpp::uvcpp_tcp_client* upstream = fs->upstream;
-      const int rc = upstream->close();
-      if (rc != 0) {
-        fs->upstream = nullptr;
-        retired_forward_clients.push_back(upstream);
-      }
-    }
+    close_forward_upstream(fs);
     if (fs->client != nullptr) {
       uvcpp::uvcpp_tcp_client* client = fs->client;
       fs->client = nullptr;
-      client->close();
+      if (close_client) client->close();
     }
     fs->c2s.items.clear();
     fs->c2s.current.clear();
@@ -1620,13 +1642,19 @@ struct TransportManager::Impl {
     }
   }
 
-  void on_upstream_close(const std::shared_ptr<ForwardSession>& fs) {
-    if (!fs) return;
-    if (fs->upstream != nullptr) {
-      retired_forward_clients.push_back(fs->upstream);
-      fs->upstream = nullptr;
+  void close_forward_upstream(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || fs->upstream_handle == nullptr) return;
+    uv_tcp_t* handle = fs->upstream_handle;
+    fs->upstream_handle = nullptr;
+    fs->upstream_ctx = nullptr;
+    if (fs->upstream_connected) {
+      uv_read_stop(reinterpret_cast<uv_stream_t*>(handle));
     }
-    finish_forward_session(fs, "", "upstream closed");
+    uv_close(reinterpret_cast<uv_handle_t*>(handle), [](uv_handle_t* h) {
+      auto* ctx = static_cast<ForwardUpstreamCtx*>(h->data);
+      delete ctx;
+      delete reinterpret_cast<uv_tcp_t*>(h);
+    });
   }
 
   void on_upstream_connect(const std::shared_ptr<ForwardSession>& fs, int status) {
@@ -1638,15 +1666,13 @@ struct TransportManager::Impl {
     }
     fs->upstream_connected = true;
     close_forward_timer(fs);
-    if (fs->upstream == nullptr) {
+    if (fs->upstream_handle == nullptr) {
       finish_forward_session(fs, "upstream connection is unavailable",
                              "upstream connection is unavailable");
       return;
     }
-    const int rc = fs->upstream->read_start_events(
-        [this, fs](uvcpp::uvcpp_tcp_client&, const uvcpp::net_read_result& result) {
-          on_upstream_read(fs, result);
-        });
+    const int rc = uv_read_start(reinterpret_cast<uv_stream_t*>(fs->upstream_handle),
+                                 &Impl::udp_alloc_cb, &Impl::forward_tcp_read_cb);
     if (rc != 0) {
       finish_forward_session(fs, "upstream read start failed: " + uv_error_string(rc),
                              "upstream read start failed");
@@ -1655,37 +1681,55 @@ struct TransportManager::Impl {
     pump_forward_write(fs, true);
   }
 
-  void on_upstream_read(const std::shared_ptr<ForwardSession>& fs,
-                        const uvcpp::net_read_result& result) {
-    if (!fs || fs->closed) return;
-    if (result.event == uvcpp::net_read_event::DATA) {
-      if (result.data == nullptr || result.size == 0) return;
-      const std::string bytes(result.data, result.size);
-      {
-        std::lock_guard<std::mutex> lock(state_mutex);
-        auto listener = listener_locked(fs->listener_id);
-        if (listener) {
-          auto it = listener->sessions.find(fs->session_id);
-          if (it != listener->sessions.end()) {
-            it->second->sent_bytes += bytes.size();
-            listener->sent_bytes += bytes.size();
-            accepted_event_locked(*it->second,
-                                  {{"type", "send"}, {"payload", bytes_json(bytes)}});
-            listener->traffic.add(fs->session_id, "s2c", bytes);
-          }
+  static void forward_tcp_connect_cb(uv_connect_t* req, int status) {
+    auto* ctx = static_cast<ForwardUpstreamCtx*>(req->data);
+    if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
+    ctx->impl->on_upstream_connect(ctx->session, status);
+  }
+
+  static void forward_tcp_read_cb(uv_stream_t* stream, ssize_t nread,
+                                  const uv_buf_t* buf) {
+    auto* ctx = static_cast<ForwardUpstreamCtx*>(stream->data);
+    if (ctx != nullptr && ctx->impl != nullptr && ctx->session) {
+      if (nread > 0 && buf != nullptr && buf->base != nullptr) {
+        std::string bytes(buf->base, static_cast<std::size_t>(nread));
+        ctx->impl->on_upstream_data(ctx->session, bytes);
+      } else if (nread < 0) {
+        ctx->impl->on_upstream_end(ctx->session, static_cast<int>(nread));
+      }
+    }
+    if (buf != nullptr && buf->base != nullptr) std::free(buf->base);
+  }
+
+  void on_upstream_data(const std::shared_ptr<ForwardSession>& fs,
+                        const std::string& bytes) {
+    if (!fs || fs->closed || bytes.empty()) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      auto listener = listener_locked(fs->listener_id);
+      if (listener) {
+        auto it = listener->sessions.find(fs->session_id);
+        if (it != listener->sessions.end()) {
+          it->second->sent_bytes += bytes.size();
+          listener->sent_bytes += bytes.size();
+          accepted_event_locked(*it->second,
+                                {{"type", "send"}, {"payload", bytes_json(bytes)}});
+          listener->traffic.add(fs->session_id, "s2c", bytes);
         }
       }
-      sniff_s2c(fs, bytes);
-      enqueue_forward_write(fs, false, bytes);
-      return;
     }
-    if (result.event == uvcpp::net_read_event::PEER_CLOSED) {
-      finish_forward_session(fs, result.fin ? std::string() : std::string("upstream reset the connection"),
-                             result.fin ? "upstream closed" : "upstream reset");
-      return;
+    sniff_s2c(fs, bytes);
+    enqueue_forward_write(fs, false, bytes);
+  }
+
+  void on_upstream_end(const std::shared_ptr<ForwardSession>& fs, int status) {
+    if (!fs || fs->closed) return;
+    if (status == UV_EOF) {
+      finish_forward_session(fs, "", "upstream closed");
+    } else {
+      finish_forward_session(fs, "upstream read failed: " + uv_error_string(status),
+                             "upstream read failed");
     }
-    finish_forward_session(fs, "upstream read failed: " + uv_error_string(result.error),
-                           "upstream read failed");
   }
 
   static void forward_connect_timer_cb(uv_timer_t* handle) {
@@ -1699,13 +1743,34 @@ struct TransportManager::Impl {
   void connect_upstream(const std::shared_ptr<ForwardSession>& fs,
                         const struct sockaddr_storage& addr) {
     if (!fs || fs->closed) return;
-    auto* upstream = new uvcpp::uvcpp_tcp_client(loop);
-    fs->upstream = upstream;
-    upstream->set_on_close([this, fs]() { on_upstream_close(fs); });
-    const int rc = upstream->connect_sockaddr(
-        reinterpret_cast<const struct sockaddr*>(&addr),
-        [this, fs](int status) { on_upstream_connect(fs, status); });
+    auto* handle = new uv_tcp_t();
+    auto* ctx = new ForwardUpstreamCtx();
+    ctx->impl = this;
+    ctx->session = fs;
+    ctx->connect_req.data = ctx;
+    ctx->write_req.data = ctx;
+    handle->data = ctx;
+    int rc = uv_tcp_init(loop_uv(), handle);
+    if (rc == 0) {
+      fs->upstream_handle = handle;
+      fs->upstream_ctx = ctx;
+      rc = uv_tcp_connect(&ctx->connect_req, handle,
+                          reinterpret_cast<const struct sockaddr*>(&addr),
+                          &Impl::forward_tcp_connect_cb);
+    }
     if (rc != 0) {
+      if (fs->upstream_handle == handle) {
+        fs->upstream_handle = nullptr;
+        fs->upstream_ctx = nullptr;
+        uv_close(reinterpret_cast<uv_handle_t*>(handle), [](uv_handle_t* h) {
+          auto* close_ctx = static_cast<ForwardUpstreamCtx*>(h->data);
+          delete close_ctx;
+          delete reinterpret_cast<uv_tcp_t*>(h);
+        });
+      } else {
+        delete ctx;
+        delete handle;
+      }
       finish_forward_session(fs, "upstream connect failed: " + uv_error_string(rc),
                              "upstream connect failed");
     }
@@ -1834,11 +1899,11 @@ struct TransportManager::Impl {
           }
         }
       }
-      finish_forward_session(fs, "", result.fin ? "peer closed" : "peer reset");
+      finish_forward_session(fs, "", result.fin ? "peer closed" : "peer reset", false);
       return;
     }
     finish_forward_session(fs, "read failed: " + uv_error_string(result.error),
-                           "read failed");
+                           "read failed", false);
   }
 
   // ---- UDP forwarding -----------------------------------------------------
@@ -2178,10 +2243,6 @@ struct TransportManager::Impl {
       if (client != nullptr) delete client;
     }
     retired.clear();
-    for (uvcpp::uvcpp_tcp_client* client : retired_forward_clients) {
-      if (client != nullptr) delete client;
-    }
-    retired_forward_clients.clear();
 
     for (uvcpp::uvcpp_tcp_server* server : retired_servers) {
       if (server != nullptr) delete server;
@@ -2325,14 +2386,6 @@ struct TransportManager::Impl {
     active.clear();
     for (auto* client : retired) delete client;
     retired.clear();
-    for (auto* client : retired_forward_clients) delete client;
-    retired_forward_clients.clear();
-    for (auto& item : forward_sessions) {
-      if (item.second && item.second->upstream != nullptr) {
-        delete item.second->upstream;
-        item.second->upstream = nullptr;
-      }
-    }
     forward_sessions.clear();
     for (auto* server : retired_servers) delete server;
     retired_servers.clear();
@@ -2948,6 +3001,208 @@ bool TransportManager::listener_close_session(const std::string& id,
     if (error) *error = "transport manager is stopping";
     return false;
   }
+  return true;
+}
+
+namespace {
+
+nlohmann::json empty_capture_categories() {
+  return {{"https", 0}, {"mysql-tls", 0}, {"plain-http", 0}, {"plain-mysql", 0}};
+}
+
+nlohmann::json capture_list_response(const nlohmann::json& source,
+                                     std::size_t fallback_limit_bytes) {
+  return {{"ok", true},
+          {"captures", source.value("captures", nlohmann::json::array())},
+          {"total", source.value("total", 0)},
+          {"totalBytes", source.value("totalBytes", std::uint64_t{0})},
+          {"limitBytes", source.value("limitBytes",
+                                      std::uint64_t{fallback_limit_bytes})},
+          {"categories", source.value("categories", empty_capture_categories())},
+          {"firstSeq", source.value("firstSeq", std::uint64_t{0})},
+          {"nextSeq", source.value("nextSeq", std::uint64_t{0})}};
+}
+
+}  // namespace
+
+nlohmann::json TransportManager::listener_traffic(const std::string& id,
+                                                  std::uint64_t after,
+                                                  int limit) const {
+  std::shared_ptr<Impl::Listener> listener;
+  std::shared_ptr<ListenerChildService> child;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener = impl_->listener_locked(id);
+    if (!listener) return {{"ok", false}, {"error", "listener not found"}};
+    if (listener->config.isolated) child = listener->child;
+  }
+  if (listener->config.isolated) {
+    if (!child || !child->running()) {
+      return {{"ok", true},
+              {"events", nlohmann::json::array()},
+              {"firstSeq", std::uint64_t{0}},
+              {"nextSeq", std::uint64_t{0}}};
+    }
+    std::string error;
+    const auto result = child->traffic(after, limit, &error);
+    if (!result.is_object()) {
+      return {{"ok", false},
+              {"error", error.empty() ? "listener child request failed" : error}};
+    }
+    return {{"ok", true},
+            {"events", result.value("events", nlohmann::json::array())},
+            {"firstSeq", result.value("firstSeq", std::uint64_t{0})},
+            {"nextSeq", result.value("nextSeq", std::uint64_t{0})}};
+  }
+  auto result = listener->traffic.query(after, limit);
+  result["ok"] = true;
+  return result;
+}
+
+bool TransportManager::listener_clear_traffic(const std::string& id,
+                                              std::string* error) {
+  std::shared_ptr<Impl::Listener> listener;
+  std::shared_ptr<ListenerChildService> child;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener = impl_->listener_locked(id);
+    if (!listener) {
+      if (error) *error = "listener not found";
+      return false;
+    }
+    if (listener->config.isolated) child = listener->child;
+  }
+  if (listener->config.isolated) {
+    if (!child || !child->running()) return true;
+    return child->clear_traffic(error);
+  }
+  listener->traffic.clear();
+  return true;
+}
+
+nlohmann::json TransportManager::listener_captures(const std::string& id,
+                                                   const std::string& category,
+                                                   const std::string& q,
+                                                   int limit, int offset) const {
+  std::shared_ptr<Impl::Listener> listener;
+  std::shared_ptr<ListenerChildService> child;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener = impl_->listener_locked(id);
+    if (!listener) return {{"ok", false}, {"error", "listener not found"}};
+    if (listener->config.isolated) child = listener->child;
+  }
+  if (listener->config.isolated) {
+    if (!child || !child->running()) {
+      return capture_list_response(nlohmann::json::object(),
+                                   listener->config.cache_limit_bytes);
+    }
+    std::string error;
+    const auto result = child->captures(category, q, limit, offset, &error);
+    if (!result.is_object()) {
+      return {{"ok", false},
+              {"error", error.empty() ? "listener child request failed" : error}};
+    }
+    return capture_list_response(result, listener->config.cache_limit_bytes);
+  }
+  return capture_list_response(listener->captures.list(category, q, limit, offset),
+                               listener->config.cache_limit_bytes);
+}
+
+nlohmann::json TransportManager::listener_capture(const std::string& id,
+                                                  const std::string& cid) const {
+  std::shared_ptr<Impl::Listener> listener;
+  std::shared_ptr<ListenerChildService> child;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener = impl_->listener_locked(id);
+    if (!listener) return {{"ok", false}, {"error", "listener not found"}};
+    if (listener->config.isolated) child = listener->child;
+  }
+  if (listener->config.isolated) {
+    if (!child || !child->running()) {
+      return {{"ok", false}, {"error", "capture not found"}, {"code", "not_found"}};
+    }
+    std::string error;
+    const auto result = child->capture(cid, &error);
+    if (!result.is_object()) {
+      if (error == "capture not found") {
+        return {{"ok", false}, {"error", error}, {"code", "not_found"}};
+      }
+      return {{"ok", false},
+              {"error", error.empty() ? "listener child request failed" : error}};
+    }
+    return {{"ok", true}, {"capture", result.value("capture", nlohmann::json::object())}};
+  }
+  nlohmann::json detail;
+  if (!listener->captures.get(cid, &detail)) {
+    return {{"ok", false}, {"error", "capture not found"}, {"code", "not_found"}};
+  }
+  return {{"ok", true}, {"capture", detail}};
+}
+
+nlohmann::json TransportManager::listener_capture_export(
+    const std::string& id, const std::string& cid, const std::string& format) const {
+  std::shared_ptr<Impl::Listener> listener;
+  std::shared_ptr<ListenerChildService> child;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener = impl_->listener_locked(id);
+    if (!listener) return {{"ok", false}, {"error", "listener not found"}};
+    if (listener->config.isolated) child = listener->child;
+  }
+  if (listener->config.isolated) {
+    if (!child || !child->running()) {
+      return {{"ok", false}, {"error", "capture not found"}, {"code", "not_found"}};
+    }
+    std::string error;
+    const auto result = child->capture_export(cid, format, &error);
+    if (!result.is_object()) {
+      if (error == "capture not found") {
+        return {{"ok", false}, {"error", error}, {"code", "not_found"}};
+      }
+      return {{"ok", false},
+              {"error", error.empty() ? "listener child request failed" : error}};
+    }
+    return {{"ok", true},
+            {"body", result.value("body", std::string())},
+            {"contentType", result.value("contentType", std::string())},
+            {"filename", result.value("filename", std::string())}};
+  }
+  nlohmann::json detail;
+  if (!listener->captures.get(cid, &detail)) {
+    return {{"ok", false}, {"error", "capture not found"}, {"code", "not_found"}};
+  }
+  CaptureExport exported;
+  if (!capture_export_data(detail, format, &exported)) {
+    return {{"ok", false},
+            {"error", exported.error.empty() ? "capture export failed" : exported.error},
+            {"code", "bad_request"}};
+  }
+  return {{"ok", true},
+          {"body", exported.body},
+          {"contentType", exported.content_type},
+          {"filename", exported.filename}};
+}
+
+bool TransportManager::listener_clear_captures(const std::string& id,
+                                               std::string* error) {
+  std::shared_ptr<Impl::Listener> listener;
+  std::shared_ptr<ListenerChildService> child;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener = impl_->listener_locked(id);
+    if (!listener) {
+      if (error) *error = "listener not found";
+      return false;
+    }
+    if (listener->config.isolated) child = listener->child;
+  }
+  if (listener->config.isolated) {
+    if (!child || !child->running()) return true;
+    return child->clear_captures(error);
+  }
+  listener->captures.clear();
   return true;
 }
 
