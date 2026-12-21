@@ -26,8 +26,9 @@ const props = withDefaults(
     receivedBytes?: number
     sentBytes?: number
     clearing?: boolean
+    liveState?: 'idle' | 'connecting' | 'open' | 'closed'
   }>(),
-  { listenerName: '', receivedBytes: 0, sentBytes: 0, clearing: false },
+  { listenerName: '', receivedBytes: 0, sentBytes: 0, clearing: false, liveState: 'idle' },
 )
 
 const emit = defineEmits<{ clear: [] }>()
@@ -38,6 +39,19 @@ const ui = useUiStore()
 
 const EXPORT_PAGE_LIMIT = 500
 const EXPORT_EVENT_LIMIT = 20000
+
+const liveLabel = computed(() => {
+  if (props.liveState === 'open') return t('listeners.traffic.liveConnected')
+  if (props.liveState === 'connecting') return t('listeners.traffic.liveConnecting')
+  if (props.liveState === 'closed') return t('listeners.traffic.liveDisconnected')
+  return ''
+})
+const liveTone = computed(() => {
+  if (props.liveState === 'open') return 'chip--success'
+  if (props.liveState === 'connecting') return 'chip--warn'
+  if (props.liveState === 'closed') return ''
+  return ''
+})
 
 const displayMode = ref<'ascii' | 'hex'>('ascii')
 const exportFormat = ref<TrafficExportFormat>('ascii')
@@ -178,6 +192,15 @@ onMounted(() => {
         <h3>{{ t('listeners.traffic.title') }}</h3>
       </div>
       <div class="card__tools listener-traffic__tools">
+        <span v-if="liveLabel" class="chip" :class="liveTone">
+          <i
+            class="status-dot"
+            :class="{
+              'status-dot--warn': liveState === 'connecting',
+              'status-dot--bad': liveState === 'closed',
+            }"
+          />{{ liveLabel }}
+        </span>
         <span class="chip">{{ t('listeners.traffic.count', { count: events.length }) }}</span>
         <span class="chip mono">↓ {{ formatBytes(receivedBytes) }} / ↑ {{ formatBytes(sentBytes) }}</span>
         <div class="segmented" role="group" :aria-label="t('listeners.traffic.title')">

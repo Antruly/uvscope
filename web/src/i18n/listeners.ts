@@ -169,6 +169,9 @@ const en: Record<string, string> = {
   'listeners.traffic.direction.c2s': 'client → upstream',
   'listeners.traffic.direction.s2c': 'upstream → client',
   'listeners.traffic.truncated': '… (truncated, {length} bytes total)',
+  'listeners.traffic.liveConnected': 'Live stream connected',
+  'listeners.traffic.liveConnecting': 'Connecting…',
+  'listeners.traffic.liveDisconnected': 'Disconnected, reconnecting…',
 
   'listeners.captures.eyebrow': 'Capture cache',
   'listeners.captures.title': 'Capture records',
@@ -435,6 +438,9 @@ const zh: Record<string, string> = {
   'listeners.traffic.direction.c2s': '客户端 → 上游',
   'listeners.traffic.direction.s2c': '上游 → 客户端',
   'listeners.traffic.truncated': '…（已截断，共 {length} 字节）',
+  'listeners.traffic.liveConnected': '实时推送已连接',
+  'listeners.traffic.liveConnecting': '连接中…',
+  'listeners.traffic.liveDisconnected': '已断开，重连中…',
 
   'listeners.captures.eyebrow': '抓包缓存',
   'listeners.captures.title': '抓包记录',
