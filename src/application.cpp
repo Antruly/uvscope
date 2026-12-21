@@ -5909,6 +5909,96 @@ int Application::self_check() {
       check(CaptureStore::to_text(detail).find("sql: SELECT 2") != std::string::npos,
             "capture store mysql text export includes the SQL");
     }
+
+    // COM_QUERY with CLIENT_QUERY_ATTRIBUTES (MySQL 8 client format).
+    {
+      auto authenticate = [&](MysqlConversationParser* parser, std::uint32_t caps) {
+        MysqlPacket p;
+        p.seq = 0;
+        p.payload = std::string(1, '\x0a') + "8.0.46\0";
+        parser->on_server_packet(p);
+        p.seq = 1;
+        p.payload = handshake_response(caps, 32);
+        parser->on_client_packet(p);  // HandshakeResponse41
+        p.seq = 2;
+        p.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+        parser->on_server_packet(p);  // auth OK
+      };
+      auto send_ok_query = [&](MysqlConversationParser* parser,
+                               const std::string& payload, MysqlResult* out) {
+        MysqlPacket p;
+        p.seq = 0;
+        p.payload = payload;
+        parser->on_client_packet(p);
+        p.seq = 1;
+        p.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+        parser->on_server_packet(p);
+        auto results = parser->take_results();
+        if (results.size() == 1) *out = results[0];
+        return results.size() == 1;
+      };
+
+      // Real MySQL 8 client bytes: parameter_count=0, parameter_set_count=1.
+      MysqlConversationParser attributes_parser;
+      authenticate(&attributes_parser, kMysqlClientQueryAttributes | 0x00000200);
+      MysqlResult result;
+      check(send_ok_query(&attributes_parser,
+                          std::string("\x03\x00\x01SELECT 1 AS one", 18),
+                          &result) &&
+                result.sql == "SELECT 1 AS one" && result.command == "query" &&
+                result.ok && result.request_bytes == 22,
+            "mysql COM_QUERY strips CLIENT_QUERY_ATTRIBUTES prefix");
+      CaptureDraft query_draft =
+          build_mysql_capture_draft(result, "session-2", "mysql-tls");
+      check(query_draft.summary == "SELECT 1 AS one",
+            "mysql query-attributes capture summary drops prefix");
+
+      // parameter_count=1 with a VAR_STRING attribute value.
+      MysqlConversationParser attribute_arg_parser;
+      authenticate(&attribute_arg_parser,
+                   kMysqlClientQueryAttributes | 0x00000200);
+      std::string with_param;
+      with_param.push_back('\x03');  // COM_QUERY
+      with_param.push_back('\x01');  // parameter_count = 1
+      with_param.push_back('\x01');  // parameter_set_count = 1
+      with_param.push_back('\x00');  // null bitmap
+      with_param.push_back('\x01');  // new_params_bind_flag
+      with_param.push_back('\xfe');  // MYSQL_TYPE_STRING
+      with_param.push_back('\x00');  // type flags
+      with_param.append("\x01" "a", 2);  // parameter name "a"
+      with_param.append("\x01" "x", 2);  // value "x"
+      with_param += "SELECT 2";
+      MysqlResult arg_result;
+      check(send_ok_query(&attribute_arg_parser, with_param, &arg_result) &&
+                arg_result.sql == "SELECT 2" && arg_result.ok,
+            "mysql COM_QUERY skips query attribute values");
+
+      // Without the capability the old body format is unchanged.
+      MysqlConversationParser plain_parser;
+      authenticate(&plain_parser, 0x00000200);
+      MysqlResult plain_result;
+      check(send_ok_query(&plain_parser, std::string("\x03SELECT 3", 9),
+                          &plain_result) &&
+                plain_result.sql == "SELECT 3",
+            "mysql COM_QUERY without query attributes stays unchanged");
+
+      // Truncated attribute header drops the capture and keeps the connection.
+      MysqlConversationParser malformed_parser;
+      authenticate(&malformed_parser, kMysqlClientQueryAttributes | 0x00000200);
+      MysqlPacket malformed_packet;
+      malformed_packet.payload = std::string("\x03\x00", 2);
+      malformed_parser.on_client_packet(malformed_packet);
+      malformed_packet.payload = std::string("\x00\x00\x00\x02\x00\x00\x00", 7);
+      malformed_parser.on_server_packet(malformed_packet);
+      check(malformed_parser.take_results().empty(),
+            "mysql malformed query attributes drop the capture");
+      MysqlResult next_result;
+      check(send_ok_query(&malformed_parser,
+                          std::string("\x03\x00\x01SELECT 4", 11),
+                          &next_result) &&
+                next_result.sql == "SELECT 4",
+            "mysql malformed query attributes keep later commands parseable");
+    }
   }
 
   // Capture store invariants: FIFO byte-limit eviction and single-entry

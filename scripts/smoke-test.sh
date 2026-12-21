@@ -2012,8 +2012,10 @@ MYSQL_CAP_PROTOCOL_41 = 0x00000200
 MYSQL_CAP_SECURE_CONNECTION = 0x00008000
 MYSQL_CAP_PLUGIN_AUTH = 0x00080000
 MYSQL_CAP_SSL = 0x00000800
-MYSQL_CLIENT_CAPS = (MYSQL_CAP_PROTOCOL_41 | MYSQL_CAP_SECURE_CONNECTION |
-                     MYSQL_CAP_PLUGIN_AUTH)
+MYSQL_CAP_QUERY_ATTRIBUTES = 0x08000000
+MYSQL_LEGACY_CLIENT_CAPS = (MYSQL_CAP_PROTOCOL_41 | MYSQL_CAP_SECURE_CONNECTION |
+                            MYSQL_CAP_PLUGIN_AUTH)
+MYSQL_CLIENT_CAPS = MYSQL_LEGACY_CLIENT_CAPS | MYSQL_CAP_QUERY_ATTRIBUTES
 MYSQL_EOF = b"\xfe\x00\x00\x02\x00"
 
 
@@ -2187,24 +2189,44 @@ def mysql_read_response(sock):
     return {"kind": "result", "columns": columns, "rows": rows}
 
 
-def mysql_send_query(sock, sql, seq=0):
-    sock.sendall(mysql_packet(seq, b"\x03" + sql.encode("utf-8")))
+def mysql_send_query(sock, sql, seq=0, query_attributes=True):
+    body = b"\x03"
+    if query_attributes:
+        body += mysql_lenenc_int(0) + mysql_lenenc_int(1)
+    body += sql.encode("utf-8")
+    sock.sendall(mysql_packet(seq, body))
+
+
+def mysql_decode_query_body(body, client_caps):
+    if not (client_caps & MYSQL_CAP_QUERY_ATTRIBUTES):
+        return body
+    if not body:
+        raise ValueError("empty mysql query body")
+    parameter_count, pos = mysql_parse_lenenc_int(body, 0)
+    if parameter_count is None or pos >= len(body):
+        raise ValueError("truncated mysql query attributes")
+    parameter_set_count, pos = mysql_parse_lenenc_int(body, pos)
+    if parameter_count != 0 or parameter_set_count != 1:
+        raise ValueError(
+            f"unsupported mock query attributes: {parameter_count}/"
+            f"{parameter_set_count}")
+    return body[pos:]
 
 
 def mysql_login(sock, use_tls=False, ssl_context=None, server_hostname=None,
-                tls_after_greeting=False):
+                tls_after_greeting=False, caps=MYSQL_CLIENT_CAPS):
     mseq, greeting = mysql_read_packet(sock)
     if not greeting or greeting[0] != 0x0a:
         raise RuntimeError(f"unexpected mysql greeting: {greeting!r}")
     if use_tls:
-        sock.sendall(mysql_packet(mseq + 1, mysql_ssl_request(MYSQL_CLIENT_CAPS)))
+        sock.sendall(mysql_packet(mseq + 1, mysql_ssl_request(caps)))
         if tls_after_greeting:
             return sock
         sock = (ssl_context or ssl._create_unverified_context()).wrap_socket(
             sock, server_hostname=server_hostname)
-        sock.sendall(mysql_packet(mseq + 2, mysql_handshake_response(MYSQL_CLIENT_CAPS)))
+        sock.sendall(mysql_packet(mseq + 2, mysql_handshake_response(caps)))
     else:
-        sock.sendall(mysql_packet(mseq + 1, mysql_handshake_response(MYSQL_CLIENT_CAPS)))
+        sock.sendall(mysql_packet(mseq + 1, mysql_handshake_response(caps)))
     _, reply = mysql_read_packet(sock)
     if not reply or reply[0] != 0x00:
         raise RuntimeError(f"mysql auth failed: {reply!r}")
@@ -2249,12 +2271,15 @@ class MockMysqlServer:
             conn.sendall(mysql_packet(0, mysql_greeting(self.tls_support and
                                                         self.ssl_context is not None)))
             seq, payload = mysql_read_packet(conn)
-            if len(payload) == 32 and (int.from_bytes(payload[:4], "little") &
-                                       MYSQL_CAP_SSL):
+            client_caps = (int.from_bytes(payload[:4], "little")
+                           if len(payload) >= 4 else 0)
+            if len(payload) == 32 and (client_caps & MYSQL_CAP_SSL):
                 if self.ssl_context is None:
                     return
                 conn = self.ssl_context.wrap_socket(conn, server_side=True)
                 seq, payload = mysql_read_packet(conn)
+                client_caps = (int.from_bytes(payload[:4], "little")
+                               if len(payload) >= 4 else 0)
             conn.sendall(mysql_packet((seq + 1) & 0xff, mysql_ok()))
             while not self.stopped:
                 seq, payload = mysql_read_packet(conn)
@@ -2272,6 +2297,7 @@ class MockMysqlServer:
                 if command != 0x03:
                     conn.sendall(mysql_packet(next_seq, mysql_ok()))
                     continue
+                body = mysql_decode_query_body(body, client_caps)
                 sql = body.decode("utf-8", "replace")
                 self.received.append(("query", sql))
                 if sql == "SELECT 1":
@@ -2355,10 +2381,18 @@ if mysql_plain_listener:
         init_reply = mysql_read_response(sock)
         check(init_reply.get("kind") == "ok", f"plain MySQL COM_INIT_DB failed: {init_reply}")
         sock.close()
+        legacy_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_plain_port), timeout=5),
+            caps=MYSQL_LEGACY_CLIENT_CAPS)
+        mysql_send_query(legacy_sock, "SELECT legacy", query_attributes=False)
+        legacy_reply = mysql_read_response(legacy_sock)
+        check(legacy_reply.get("kind") == "ok",
+              f"plain MySQL legacy query response wrong: {legacy_reply}")
+        legacy_sock.close()
         check(wait_until(lambda: call(
             "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
                   f"?category=plain-mysql"
-        )[1].get("total", 0) >= 4),
+        )[1].get("total", 0) >= 5),
             "plain MySQL captures were not recorded")
         status, plain_caps = call(
             "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
@@ -2369,14 +2403,21 @@ if mysql_plain_listener:
         insert_cap = by_sql.get("INSERT INTO t VALUES (1), (2)", {})
         bad_cap = by_sql.get("SELECT bad", {})
         init_cap = by_sql.get("", {})
-        check(status == 200 and plain_caps.get("categories", {}).get("plain-mysql", 0) >= 4 and
+        legacy_cap = by_sql.get("SELECT legacy", {})
+        check(status == 200 and plain_caps.get("categories", {}).get("plain-mysql", 0) >= 5 and
               plain_caps.get("categories", {}).get("mysql-tls", 0) == 0,
               f"plain MySQL categories wrong: {plain_caps.get('categories')}")
+        check(not any(str(item.get("sql", "")).startswith("\x00\x01")
+                      for item in plain_items),
+              f"plain MySQL capture SQL kept query-attributes prefix: {plain_items}")
         check(select_cap.get("command") == "query" and select_cap.get("ok") is True and
               select_cap.get("rowCount") == 1 and select_cap.get("columnCount") == 1 and
               select_cap.get("summary") == "SELECT 1" and
               select_cap.get("columns") == ["1"],
               f"plain MySQL SELECT 1 capture wrong: {select_cap}")
+        check(legacy_cap.get("command") == "query" and legacy_cap.get("ok") is True and
+              legacy_cap.get("summary") == "SELECT legacy",
+              f"plain MySQL legacy capture wrong: {legacy_cap}")
         check(insert_cap.get("ok") is True and insert_cap.get("affectedRows") == 2 and
               insert_cap.get("lastInsertId") == 7 and insert_cap.get("warnings") == 1,
               f"plain MySQL INSERT capture wrong: {insert_cap}")
@@ -2517,6 +2558,9 @@ if mysql_tls_listener:
               tls_caps.get("categories", {}).get("mysql-tls", 0) >= 5 and
               tls_caps.get("categories", {}).get("plain-mysql", 0) == 0,
               f"mysql-tls categories wrong: {tls_caps.get('categories')}")
+        check(not any(str(item.get("sql", "")).startswith("\x00\x01")
+                      for item in tls_items),
+              f"mysql-tls capture SQL kept query-attributes prefix: {tls_items}")
         check(tls_select.get("category") == "mysql-tls" and
               tls_select.get("command") == "query" and
               tls_select.get("ok") is True and

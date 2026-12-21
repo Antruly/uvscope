@@ -214,8 +214,10 @@ list item; `sql` may be truncated at 256 KiB with `truncated: true`):
 | `requestBytes` / `responseBytes` | MySQL packet bytes including 4-byte headers for the command and its response |
 | `summary` | Single-line SQL truncated to 200 characters (`USE <db>` for `init_db`); used as fallback when empty |
 
-Authentication and handshake packets never produce captures. Only commands whose response
-completed are stored; an unfinished request at connection EOF is dropped. Non-SQL commands
+Authentication and handshake packets never produce captures. MySQL 8 `COM_QUERY` packets with
+`CLIENT_QUERY_ATTRIBUTES` have the query-attributes prefix removed, so `sql` contains only the SQL
+text. Only commands whose response completed are stored; an unfinished request at connection EOF is
+dropped. Non-SQL commands
 (`COM_PING`, `COM_STMT_EXECUTE`, etc.) are parsed for response synchronization but are not stored.
 Text export renders `sql`, `command`, `ok`, row/column/error fields for MySQL captures.
 

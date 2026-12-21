@@ -19,6 +19,7 @@ constexpr std::uint64_t kMysqlMaxRowCount = 10000000ULL;
 constexpr std::uint32_t kMysqlClientSsl = 0x00000800;
 constexpr std::uint32_t kMysqlClientDeprecateEof = 0x01000000;
 constexpr std::uint32_t kMysqlClientPluginAuth = 0x00080000;
+constexpr std::uint32_t kMysqlClientQueryAttributes = 0x08000000;
 
 struct MysqlPacket {
   std::uint8_t seq = 0;

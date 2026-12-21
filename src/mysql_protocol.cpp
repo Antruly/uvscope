@@ -84,6 +84,108 @@ bool read_lenenc_string(const std::string& s, std::size_t* pos, std::string* out
   return true;
 }
 
+bool skip_bytes(const std::string& s, std::size_t* pos, std::size_t count) {
+  if (pos == nullptr || *pos > s.size() || count > s.size() - *pos) return false;
+  *pos += count;
+  return true;
+}
+
+bool skip_binary_parameter_value(const std::string& s, std::size_t* pos,
+                                 std::uint8_t type) {
+  switch (type) {
+    case 0x06:  // MYSQL_TYPE_NULL
+      return true;
+    case 0x01:  // MYSQL_TYPE_TINY
+    case 0x0d:  // MYSQL_TYPE_YEAR
+      return skip_bytes(s, pos, 1);
+    case 0x02:  // MYSQL_TYPE_SHORT
+      return skip_bytes(s, pos, 2);
+    case 0x03:  // MYSQL_TYPE_LONG
+    case 0x09:  // MYSQL_TYPE_INT24
+    case 0x04:  // MYSQL_TYPE_FLOAT
+      return skip_bytes(s, pos, 4);
+    case 0x08:  // MYSQL_TYPE_LONGLONG
+    case 0x05:  // MYSQL_TYPE_DOUBLE
+      return skip_bytes(s, pos, 8);
+    case 0x07:  // MYSQL_TYPE_TIMESTAMP
+    case 0x0a:  // MYSQL_TYPE_DATE
+    case 0x0b:  // MYSQL_TYPE_TIME
+    case 0x0c:  // MYSQL_TYPE_DATETIME
+      // Temporal binary protocol values are prefixed by a length byte (0..11).
+      return read_lenenc_string(s, pos, nullptr);
+    case 0x00:  // MYSQL_TYPE_DECIMAL
+    case 0x0f:  // MYSQL_TYPE_VARCHAR
+    case 0x10:  // MYSQL_TYPE_BIT
+    case 0x14:  // MYSQL_TYPE_TYPED_ARRAY
+    case 0xf5:  // MYSQL_TYPE_JSON
+    case 0xf6:  // MYSQL_TYPE_NEWDECIMAL
+    case 0xf7:  // MYSQL_TYPE_ENUM
+    case 0xf8:  // MYSQL_TYPE_SET
+    case 0xf9:  // MYSQL_TYPE_TINY_BLOB
+    case 0xfa:  // MYSQL_TYPE_MEDIUM_BLOB
+    case 0xfb:  // MYSQL_TYPE_LONG_BLOB
+    case 0xfc:  // MYSQL_TYPE_BLOB
+    case 0xfd:  // MYSQL_TYPE_VAR_STRING
+    case 0xfe:  // MYSQL_TYPE_STRING
+    case 0xff:  // MYSQL_TYPE_GEOMETRY
+      return read_lenenc_string(s, pos, nullptr);
+    default:
+      return false;
+  }
+}
+
+// Extracts the SQL text from a COM_QUERY payload body (the bytes after the
+// command byte). When the client negotiated CLIENT_QUERY_ATTRIBUTES, the body
+// starts with parameter_count/parameter_set_count and optional parameter
+// definitions/values before the SQL text.
+bool extract_com_query_sql(const std::string& body, std::uint32_t client_caps,
+                           std::string* sql) {
+  if ((client_caps & kMysqlClientQueryAttributes) == 0) {
+    if (sql) *sql = body;
+    return true;
+  }
+  std::size_t pos = 0;
+  std::uint64_t parameter_count = 0;
+  std::uint64_t parameter_set_count = 0;
+  if (!read_lenenc_int(body, &pos, &parameter_count)) return false;
+  if (!read_lenenc_int(body, &pos, &parameter_set_count)) return false;
+  if (parameter_set_count != 1) return false;
+  if (parameter_count == 0) {
+    if (sql) sql->assign(body, pos, body.size() - pos);
+    return true;
+  }
+  if (parameter_count > body.size()) return false;
+  const std::size_t bitmap_len =
+      static_cast<std::size_t>((parameter_count + 7) / 8);
+  if (pos > body.size() || bitmap_len > body.size() - pos) return false;
+  const std::size_t bitmap_start = pos;
+  pos += bitmap_len;
+  if (pos >= body.size()) return false;
+  if (static_cast<unsigned char>(body[pos]) != 1) return false;  // bind flag
+  ++pos;
+
+  std::vector<std::uint8_t> types;
+  types.reserve(static_cast<std::size_t>(parameter_count));
+  for (std::uint64_t i = 0; i < parameter_count; ++i) {
+    if (pos > body.size() || body.size() - pos < 2) return false;
+    const std::uint8_t type = static_cast<std::uint8_t>(body[pos]);
+    pos += 2;  // type (low byte) + flags (high byte)
+    if (!read_lenenc_string(body, &pos, nullptr)) return false;
+    types.push_back(type);
+  }
+  for (std::uint64_t i = 0; i < parameter_count; ++i) {
+    const bool is_null =
+        (static_cast<unsigned char>(body[bitmap_start + i / 8]) &
+         (1u << (i % 8))) != 0;
+    if (is_null) continue;
+    if (!skip_binary_parameter_value(body, &pos, types[static_cast<std::size_t>(i)])) {
+      return false;
+    }
+  }
+  if (sql) sql->assign(body, pos, body.size() - pos);
+  return true;
+}
+
 std::string single_line_sql(const std::string& sql) {
   std::string out;
   out.reserve(std::min<std::size_t>(sql.size(), kMysqlMaxSummaryChars));
@@ -267,11 +369,20 @@ void MysqlConversationParser::begin_pending(std::uint8_t type,
   switch (type) {
     case 0x03:  // COM_QUERY
       pending_.command = "query";
-      pending_.emit = true;
-      pending_.sql = body;
-      if (body.size() > kMysqlMaxSqlBytes) {
-        pending_.sql.resize(kMysqlMaxSqlBytes);
-        pending_.truncated = true;
+      {
+        std::string sql;
+        if (extract_com_query_sql(body, client_caps_, &sql)) {
+          pending_.emit = true;
+          pending_.sql = std::move(sql);
+          if (pending_.sql.size() > kMysqlMaxSqlBytes) {
+            pending_.sql.resize(kMysqlMaxSqlBytes);
+            pending_.truncated = true;
+          }
+        } else {
+          // Malformed query attributes: drop this capture but still consume
+          // the server response to keep later commands aligned.
+          pending_.emit = false;
+        }
       }
       break;
     case 0x16:  // COM_STMT_PREPARE
