@@ -604,8 +604,10 @@ SOCKS5_PORT="${SOCKS5_PORT}" SOCKS5_AUTH_PORT="${SOCKS5_AUTH_PORT}" \
 SOCKS5_UDP_TARGET_PORT="${SOCKS5_UDP_TARGET_PORT}" TCP_PORT="${TCP_PORT}" python3 - <<'PY'
 import base64
 import hashlib
+import http.client
 import http.cookiejar
 import http.server
+import ssl
 import json
 import os
 import shutil
@@ -1449,23 +1451,553 @@ if patch_listener:
     status, deleted = call("DELETE", f"/api/transport/listeners/{patch_listener}")
     check(status == 200 and deleted.get("ok") is True, f"PATCH listener delete failed: {deleted}")
 
-# 6. Intercept mode reports an explicit unsupported error.
+# 6. Intercept validation and the still-unsupported mysql-tls mode.
 intercept_port = pick_port()
-status, created = call("POST", "/api/transport/listeners", {
-    "transport": "tcp", "name": "smoke-intercept", "host": "127.0.0.1",
+status, invalid_intercept = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-intercept-no-target", "host": "127.0.0.1",
     "port": intercept_port, "intercept": "https", "start": False,
 })
-intercept_listener = created.get("listener", "")
-check(status == 200 and bool(intercept_listener),
-      f"intercept listener create failed: {created}")
-if intercept_listener:
+check(status == 400 and
+      "intercept requires an upstream forward target" in
+      str(invalid_intercept.get("error", "")),
+      f"intercept without upstream target should fail: {status} {invalid_intercept}")
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-intercept-mysql", "host": "127.0.0.1",
+    "port": pick_port(), "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "intercept": "mysql-tls", "start": False,
+})
+mysql_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_listener),
+      f"mysql-tls intercept listener create failed: {created}")
+if mysql_listener:
     status, started = call(
-        "POST", f"/api/transport/listeners/{intercept_listener}/start")
+        "POST", f"/api/transport/listeners/{mysql_listener}/start")
     check(status == 400 and "intercept" in str(started.get("error", "")).lower(),
-          f"intercept start should fail explicitly: {status} {started}")
-    status, deleted = call("DELETE", f"/api/transport/listeners/{intercept_listener}")
+          f"mysql-tls intercept start should fail explicitly: {status} {started}")
+    _, mysql_state = call("GET", f"/api/transport/listeners/{mysql_listener}")
+    check(mysql_state.get("listener", {}).get("state") == "error",
+          f"mysql-tls intercept listener state wrong: {mysql_state.get('listener')}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_listener}")
     check(status == 200 and deleted.get("ok") is True,
-          f"intercept listener delete failed: {deleted}")
+          f"mysql-tls intercept listener delete failed: {deleted}")
+
+# ---------------------------------------------------------------------------
+# 6b. HTTPS interception (intercept="https").
+# ---------------------------------------------------------------------------
+https_cert_dir = os.path.join(os.path.dirname(os.environ["COOKIE_JAR"]), "https-certs")
+os.makedirs(https_cert_dir, exist_ok=True)
+upstream_cert = os.path.join(https_cert_dir, "upstream-cert.pem")
+upstream_key = os.path.join(https_cert_dir, "upstream-key.pem")
+listener_cert = os.path.join(https_cert_dir, "listener-cert.pem")
+listener_key = os.path.join(https_cert_dir, "listener-key.pem")
+for cert_path, key_path in ((upstream_cert, upstream_key),
+                            (listener_cert, listener_key)):
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", key_path, "-out", cert_path, "-days", "2",
+        "-subj", "/CN=localhost",
+        "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+    ], check=True, capture_output=True)
+https_cert_pem = open(listener_cert, "r", encoding="utf-8").read()
+https_key_pem = open(listener_key, "r", encoding="utf-8").read()
+
+https_seen = {"paths": [], "bodies": [], "hosts": []}
+
+
+class HttpsUpstreamHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body, content_type="text/plain"):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        https_seen["paths"].append(self.path)
+        https_seen["hosts"].append(self.headers.get("Host", ""))
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/ok":
+            self._send(200, b"https-ok-body")
+        else:
+            self._send(404, b"https-missing")
+
+    def do_POST(self):
+        https_seen["paths"].append(self.path)
+        https_seen["hosts"].append(self.headers.get("Host", ""))
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        body = self.rfile.read(length) if length > 0 else b""
+        https_seen["bodies"].append(body)
+        self._send(200, body)
+
+
+class QuietHttpsServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        # The binary non-HTTP decrypted payload test intentionally makes the
+        # TLS-wrapped HTTP server reject a malformed request.
+        pass
+
+
+https_server = QuietHttpsServer(("127.0.0.1", 0), HttpsUpstreamHandler)
+https_server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+https_server_ctx.load_cert_chain(upstream_cert, upstream_key)
+https_server.socket = https_server_ctx.wrap_socket(https_server.socket,
+                                                   server_side=True)
+https_upstream_port = https_server.server_address[1]
+threading.Thread(target=https_server.serve_forever, daemon=True).start()
+
+
+def raw_https_request(port, request_bytes, context=None, server_hostname=None):
+    if context is None:
+        context = ssl._create_unverified_context()
+    raw = socket.create_connection(("127.0.0.1", port), timeout=5)
+    tls = context.wrap_socket(raw, server_hostname=server_hostname)
+    tls.settimeout(5)
+    tls.sendall(request_bytes)
+    received = b""
+    while True:
+        try:
+            chunk = tls.recv(4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        received += chunk
+    tls.close()
+    return received
+
+
+# 6b-1. Empty certificate configuration -> ephemeral MITM certificate.
+https_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-ephemeral", "host": "127.0.0.1",
+    "port": https_port, "forwardHost": "127.0.0.1",
+    "forwardPort": https_upstream_port, "sniff": True,
+    "intercept": "https", "start": True,
+})
+https_listener = created.get("listener", "")
+check(status == 200 and bool(https_listener),
+      f"ephemeral HTTPS listener create failed: {created}")
+if https_listener:
+    check(wait_listener(https_listener), "ephemeral HTTPS listener did not start")
+    _, https_snapshot = call("GET", f"/api/transport/listeners/{https_listener}")
+    https_state = https_snapshot.get("listener", {})
+    snapshot_text = json.dumps(https_snapshot)
+    check(https_state.get("intercept") == "https" and
+          https_state.get("hasCertKey") is False and
+          "BEGIN CERTIFICATE" not in snapshot_text and
+          "BEGIN PRIVATE KEY" not in snapshot_text and
+          "certPem" not in snapshot_text and "keyPem" not in snapshot_text,
+          f"ephemeral HTTPS snapshot leaked or misreported cert state: {https_state}")
+    client = http.client.HTTPSConnection(
+        "127.0.0.1", https_port, context=ssl._create_unverified_context(), timeout=5)
+    expected_host = f"127.0.0.1:{https_port}"
+    try:
+        client.request("GET", "/ok", headers={"Host": expected_host})
+        response = client.getresponse()
+        ok_body = response.read()
+        check(response.status == 200 and ok_body == b"https-ok-body",
+              f"HTTPS MITM /ok mismatch: {response.status} {ok_body!r}")
+        client.request("POST", "/echo", body=b"tls-plain-body",
+                       headers={"Host": expected_host,
+                                "Content-Type": "text/plain"})
+        response = client.getresponse()
+        echo_body = response.read()
+        check(response.status == 200 and echo_body == b"tls-plain-body",
+              f"HTTPS MITM /echo mismatch: {response.status} {echo_body!r}")
+    finally:
+        client.close()
+    check(https_seen["bodies"] and https_seen["bodies"][-1] == b"tls-plain-body",
+          f"upstream did not see the decrypted POST body: {https_seen['bodies']}")
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{https_listener}/captures?category=https"
+    )[1].get("total", 0) >= 2), "HTTPS captures were not recorded")
+    status, https_caps = call(
+        "GET", f"/api/transport/listeners/{https_listener}/captures"
+              f"?category=https&limit=50")
+    cap_items = https_caps.get("captures", [])
+    ok_cap = next((item for item in cap_items
+                   if item.get("method") == "GET" and item.get("path") == "/ok"), {})
+    echo_cap = next((item for item in cap_items
+                     if item.get("method") == "POST" and item.get("path") == "/echo"), {})
+    expected_url = f"https://{expected_host}/ok"
+    check(status == 200 and ok_cap.get("category") == "https" and
+          ok_cap.get("scheme") == "https" and
+          ok_cap.get("summary") == f"GET {expected_url}" and
+          ok_cap.get("url") == expected_url and
+          ok_cap.get("host") == expected_host and
+          ok_cap.get("status") == 200 and
+          https_caps.get("categories", {}).get("https", 0) >= 2,
+          f"HTTPS GET capture fields wrong: {ok_cap} / {https_caps.get('categories')}")
+    if ok_cap.get("id"):
+        status, ok_detail = call(
+            "GET", f"/api/transport/listeners/{https_listener}/captures/{ok_cap['id']}")
+        ok_detail_cap = ok_detail.get("capture", {})
+        check(status == 200 and
+              ok_detail_cap.get("responseBody", {}).get("text") == "https-ok-body" and
+              ok_detail_cap.get("requestHeaders") is not None,
+              f"HTTPS GET capture detail wrong: {ok_detail_cap}")
+    check(echo_cap.get("category") == "https" and
+          echo_cap.get("summary") ==
+          f"POST https://{expected_host}/echo" and
+          echo_cap.get("status") == 200,
+          f"HTTPS POST capture fields wrong: {echo_cap}")
+    if echo_cap.get("id"):
+        status, echo_detail = call(
+            "GET", f"/api/transport/listeners/{https_listener}/captures/{echo_cap['id']}")
+        echo_detail_cap = echo_detail.get("capture", {})
+        check(status == 200 and
+              echo_detail_cap.get("requestBody", {}).get("text") == "tls-plain-body" and
+              echo_detail_cap.get("responseBody", {}).get("text") == "tls-plain-body",
+              f"HTTPS POST capture bodies wrong: {echo_detail_cap}")
+
+    status, https_traffic = call(
+        "GET", f"/api/transport/listeners/{https_listener}/traffic?after=0")
+    traffic_events = https_traffic.get("events", [])
+    c2s_events = [item for item in traffic_events if item.get("direction") == "c2s"]
+    s2c_events = [item for item in traffic_events if item.get("direction") == "s2c"]
+    c2s_text = "".join(item.get("payload", {}).get("text", "") for item in c2s_events)
+    s2c_text = "".join(item.get("payload", {}).get("text", "") for item in s2c_events)
+    check(status == 200 and bool(c2s_events) and bool(s2c_events) and
+          "GET /ok HTTP/1.1" in c2s_text and
+          "POST /echo HTTP/1.1" in c2s_text and
+          ("HTTP/1.1 200" in s2c_text or "HTTP/1.0 200" in s2c_text) and
+          "https-ok-body" in s2c_text and
+          all(bool(item.get("payload", {}).get("hex")) for item in traffic_events),
+          f"HTTPS traffic was not decrypted plaintext: c2s={c2s_text!r} "
+          f"s2c={s2c_text!r}")
+
+    _, https_events_payload = call(
+        "GET", f"/api/transport/listeners/{https_listener}/events?after=0&limit=100")
+    tls_ready = next((item for item in https_events_payload.get("events", [])
+                      if item.get("type") == "tls-ready"), {})
+    check(bool(tls_ready) and
+          str(tls_ready.get("version", "")).startswith("TLSv1") and
+          "alpn" in tls_ready and "sni" in tls_ready,
+          f"HTTPS tls-ready event missing or wrong: {tls_ready}")
+
+    # Plaintext and binary clients fail the handshake without hurting the listener.
+    for garbage in (b"GET / HTTP/1.1\r\nHost: bad\r\n\r\n",
+                    bytes(range(16)), b"\x00\x01binary-garbage"):
+        bad_client = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+        try:
+            bad_client.sendall(garbage)
+            bad_client.settimeout(2)
+            try:
+                bad_client.recv(1024)
+            except OSError:
+                pass
+        finally:
+            bad_client.close()
+    try:
+        binary_raw = socket.create_connection(("127.0.0.1", https_port), timeout=5)
+        binary_tls = ssl._create_unverified_context().wrap_socket(
+            binary_raw, server_hostname="localhost")
+        binary_tls.sendall(b"\x00\x01\x02binary-not-http\xff")
+        time.sleep(0.2)
+        binary_tls.close()
+    except OSError:
+        pass
+    check(wait_until(lambda: any(
+        item.get("state") == "error" and
+        ("tls" in str(item.get("error", "")).lower() or
+         "handshake" in str(item.get("error", "")).lower())
+        for item in call(
+            "GET", f"/api/transport/listeners/{https_listener}/sessions"
+        )[1].get("sessions", []))),
+          "bad TLS clients did not record session error events")
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{https_listener}"
+    )[1].get("listener", {}).get("state") == "listening"),
+          "HTTPS listener left listening after bad clients")
+    after = raw_https_request(
+        https_port,
+        b"GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    check(b"https-ok-body" in after,
+          f"HTTPS listener stopped serving after bad clients: {after!r}")
+
+    status, deleted = call("DELETE", f"/api/transport/listeners/{https_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"HTTPS ephemeral listener delete failed: {deleted}")
+
+# 6b-1b. An upstream that rejects TLS fails the session without hurting the listener.
+upstream_trap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+upstream_trap.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+upstream_trap.bind(("127.0.0.1", 0))
+upstream_trap.listen(8)
+upstream_trap.settimeout(0.2)
+upstream_trap_port = upstream_trap.getsockname()[1]
+upstream_trap_stop = [False]
+
+
+def upstream_trap_loop():
+    while not upstream_trap_stop[0]:
+        try:
+            conn, _ = upstream_trap.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        try:
+            conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+
+threading.Thread(target=upstream_trap_loop, daemon=True).start()
+upstream_tls_fail_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-upstream-tls-fail",
+    "host": "127.0.0.1", "port": upstream_tls_fail_port,
+    "forwardHost": "127.0.0.1", "forwardPort": upstream_trap_port,
+    "intercept": "https", "sniff": True, "start": True,
+})
+upstream_tls_fail_listener = created.get("listener", "")
+check(status == 200 and bool(upstream_tls_fail_listener),
+      f"upstream TLS failure listener create failed: {created}")
+if upstream_tls_fail_listener:
+    check(wait_listener(upstream_tls_fail_listener),
+          "upstream TLS failure listener did not start")
+    try:
+        failing_client = http.client.HTTPSConnection(
+            "127.0.0.1", upstream_tls_fail_port,
+            context=ssl._create_unverified_context(), timeout=5)
+        failing_client.request("GET", "/ok", headers={"Host": "localhost"})
+        failing_client.getresponse().read()
+        failing_client.close()
+    except (OSError, http.client.HTTPException):
+        pass
+    check(wait_until(lambda: any(
+        item.get("state") == "error" and
+        "upstream tls" in str(item.get("error", "")).lower()
+        for item in call(
+            "GET", f"/api/transport/listeners/{upstream_tls_fail_listener}/sessions"
+        )[1].get("sessions", []))),
+          "upstream TLS failure did not record an upstream tls error")
+    _, upstream_fail_state = call(
+        "GET", f"/api/transport/listeners/{upstream_tls_fail_listener}")
+    check(upstream_fail_state.get("listener", {}).get("state") == "listening",
+          f"listener left listening after upstream TLS failure: "
+          f"{upstream_fail_state.get('listener')}")
+    status, deleted = call(
+        "DELETE", f"/api/transport/listeners/{upstream_tls_fail_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"upstream TLS failure listener delete failed: {deleted}")
+upstream_trap_stop[0] = True
+upstream_trap.close()
+
+# 6b-2. Custom certPem/keyPem with certificate verification.
+custom_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-custom", "host": "127.0.0.1",
+    "port": custom_port, "forwardHost": "127.0.0.1",
+    "forwardPort": https_upstream_port, "sniff": True,
+    "intercept": "https", "certPem": https_cert_pem, "keyPem": https_key_pem,
+    "start": True,
+})
+custom_listener = created.get("listener", "")
+check(status == 200 and bool(custom_listener),
+      f"custom certificate HTTPS listener create failed: {created}")
+if custom_listener:
+    check(wait_listener(custom_listener), "custom HTTPS listener did not start")
+    _, custom_snapshot = call("GET", f"/api/transport/listeners/{custom_listener}")
+    custom_text = json.dumps(custom_snapshot)
+    check(custom_snapshot.get("listener", {}).get("hasCertKey") is True and
+          "BEGIN CERTIFICATE" not in custom_text and
+          "BEGIN PRIVATE KEY" not in custom_text and
+          "certPem" not in custom_text and "keyPem" not in custom_text,
+          f"custom certificate snapshot leaked or misreported cert state: "
+          f"{custom_snapshot.get('listener')}")
+    with opener.open(base + "/api/transport/listeners", timeout=5) as list_response:
+        listener_list_text = list_response.read().decode("utf-8")
+    check("BEGIN CERTIFICATE" not in listener_list_text and
+          "BEGIN PRIVATE KEY" not in listener_list_text and
+          "certPem" not in listener_list_text and
+          "keyPem" not in listener_list_text,
+          "listener list response leaked certificate material")
+    verify_ctx = ssl.create_default_context(cafile=listener_cert)
+    verified_reply = raw_https_request(
+        custom_port,
+        b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        context=verify_ctx, server_hostname="localhost")
+    check(b"200" in verified_reply and b"https-ok-body" in verified_reply,
+          f"verified HTTPS client did not receive the response: {verified_reply!r}")
+    alpn_ctx = ssl._create_unverified_context()
+    alpn_ctx.set_alpn_protocols(["h2", "http/1.1"])
+    alpn_sock = alpn_ctx.wrap_socket(
+        socket.create_connection(("127.0.0.1", custom_port), timeout=5),
+        server_hostname="localhost")
+    check(alpn_sock.selected_alpn_protocol() == "http/1.1",
+          f"HTTPS interception selected the wrong ALPN: "
+          f"{alpn_sock.selected_alpn_protocol()}")
+    alpn_sock.close()
+    h2_only_ctx = ssl._create_unverified_context()
+    h2_only_ctx.set_alpn_protocols(["h2"])
+    h2_only_sock = h2_only_ctx.wrap_socket(
+        socket.create_connection(("127.0.0.1", custom_port), timeout=5),
+        server_hostname="localhost")
+    check(h2_only_sock.selected_alpn_protocol() is None,
+          f"HTTPS interception negotiated h2: {h2_only_sock.selected_alpn_protocol()}")
+    h2_only_sock.close()
+    check(wait_until(lambda: call(
+        "GET", f"/api/transport/listeners/{custom_listener}/captures?category=https"
+    )[1].get("total", 0) >= 1), "custom certificate HTTPS capture missing")
+    _, custom_events = call(
+        "GET", f"/api/transport/listeners/{custom_listener}/events?after=0&limit=100")
+    check(any(item.get("type") == "tls-ready" and item.get("sni") == "localhost"
+              for item in custom_events.get("events", [])),
+          f"tls-ready did not record the ClientHello SNI: "
+          f"{custom_events.get('events', [])}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{custom_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"custom HTTPS listener delete failed: {deleted}")
+
+# 6b-3. certId resolution, including an isolated child listener.
+status, imported = call("POST", "/api/tls/certificates/import", {
+    "name": "smoke-https-import", "certPem": https_cert_pem,
+    "keyPem": https_key_pem,
+})
+imported_cert_id = imported.get("certificate", {}).get("id", "")
+check(status == 200 and bool(imported_cert_id),
+      f"certificate import failed: {status} {imported}")
+if imported_cert_id:
+    iso_https_port = pick_port()
+    status, created = call("POST", "/api/transport/listeners", {
+        "transport": "tcp", "name": "smoke-https-isolated", "host": "127.0.0.1",
+        "port": iso_https_port, "forwardHost": "127.0.0.1",
+        "forwardPort": https_upstream_port, "sniff": True,
+        "intercept": "https", "certId": imported_cert_id,
+        "isolated": True, "start": True,
+    })
+    iso_https_listener = created.get("listener", "")
+    check(status == 200 and bool(iso_https_listener),
+          f"isolated certId HTTPS listener create failed: {created}")
+    if iso_https_listener:
+        check(wait_listener(iso_https_listener),
+              "isolated certId HTTPS listener did not start")
+        _, iso_snapshot = call("GET", f"/api/transport/listeners/{iso_https_listener}")
+        iso_state = iso_snapshot.get("listener", {})
+        iso_pid = iso_state.get("pid", 0)
+        check(iso_state.get("state") == "listening" and iso_pid > 0 and
+              iso_state.get("hasCertKey") is True,
+              f"isolated HTTPS snapshot wrong: {iso_state}")
+        iso_ctx = ssl.create_default_context(cafile=listener_cert)
+        iso_client = http.client.HTTPSConnection(
+            "127.0.0.1", iso_https_port, context=iso_ctx, timeout=5)
+        try:
+            iso_client.request("GET", "/ok", headers={"Host": "localhost"})
+            iso_response = iso_client.getresponse()
+            iso_body = iso_response.read()
+            check(iso_response.status == 200 and iso_body == b"https-ok-body",
+                  f"isolated certId HTTPS response mismatch: "
+                  f"{iso_response.status} {iso_body!r}")
+        finally:
+            iso_client.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{iso_https_listener}/captures"
+                  f"?category=https"
+        )[1].get("total", 0) >= 1),
+            "isolated HTTPS capture was not visible via IPC")
+        status, iso_caps = call(
+            "GET", f"/api/transport/listeners/{iso_https_listener}/captures"
+                  f"?category=https")
+        iso_cap = iso_caps.get("captures", [{}])[0] if iso_caps.get("captures") else {}
+        check(status == 200 and iso_cap.get("category") == "https" and
+              iso_cap.get("scheme") == "https" and
+              iso_cap.get("summary") == "GET https://localhost/ok" and
+              iso_cap.get("status") == 200,
+              f"isolated HTTPS capture fields wrong: {iso_caps}")
+        status, iso_traffic = call(
+            "GET", f"/api/transport/listeners/{iso_https_listener}/traffic?after=0")
+        iso_directions = {item.get("direction")
+                          for item in iso_traffic.get("events", [])}
+        iso_c2s = "".join(item.get("payload", {}).get("text", "")
+                          for item in iso_traffic.get("events", [])
+                          if item.get("direction") == "c2s")
+        check(status == 200 and {"c2s", "s2c"}.issubset(iso_directions) and
+              "GET /ok HTTP/1.1" in iso_c2s,
+              f"isolated HTTPS traffic was not plaintext via IPC: {iso_directions}")
+        status, deleted = call("DELETE",
+                               f"/api/transport/listeners/{iso_https_listener}")
+        check(status == 200 and deleted.get("ok") is True,
+              f"isolated HTTPS listener delete failed: {deleted}")
+        if os.name == "posix" and iso_pid:
+            reaped = False
+            for _ in range(80):
+                try:
+                    os.kill(iso_pid, 0)
+                except ProcessLookupError:
+                    reaped = True
+                    break
+                except PermissionError:
+                    pass
+                time.sleep(0.1)
+            check(reaped, f"isolated HTTPS child was not reaped: {iso_pid}")
+
+# 6b-4. Mismatched certificate/private key fails at start; fixing restarts it.
+mismatch_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-https-mismatch", "host": "127.0.0.1",
+    "port": mismatch_port, "forwardHost": "127.0.0.1",
+    "forwardPort": https_upstream_port, "intercept": "https",
+    "certPem": https_cert_pem,
+    "keyPem": open(upstream_key, "r", encoding="utf-8").read(),
+    "start": False,
+})
+mismatch_listener = created.get("listener", "")
+check(status == 200 and bool(mismatch_listener),
+      f"mismatch HTTPS listener create failed: {created}")
+if mismatch_listener:
+    status, started = call(
+        "POST", f"/api/transport/listeners/{mismatch_listener}/start")
+    error_text = str(started.get("error", "")).lower()
+    check(status == 400 and "certificate" in error_text and "key" in error_text,
+          f"mismatch certificate start should fail clearly: {status} {started}")
+    _, mismatch_state = call("GET", f"/api/transport/listeners/{mismatch_listener}")
+    check(mismatch_state.get("listener", {}).get("state") == "error" and
+          "certificate" in str(
+              mismatch_state.get("listener", {}).get("error", "")).lower(),
+          f"mismatch listener state wrong: {mismatch_state.get('listener')}")
+    status, patched = call(
+        "PATCH", f"/api/transport/listeners/{mismatch_listener}",
+        {"certPem": https_cert_pem, "keyPem": https_key_pem})
+    check(status == 200 and patched.get("ok") is True,
+          f"PATCH certificate fix failed: {status} {patched}")
+    status, started = call(
+        "POST", f"/api/transport/listeners/{mismatch_listener}/start")
+    check(status == 200 and started.get("ok") is True,
+          f"fixed certificate listener did not start: {status} {started}")
+    check(wait_listener(mismatch_listener),
+          "fixed certificate listener is not listening")
+    fixed_reply = raw_https_request(
+        mismatch_port,
+        b"GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        context=ssl.create_default_context(cafile=listener_cert),
+        server_hostname="localhost")
+    check(b"https-ok-body" in fixed_reply,
+          f"fixed certificate listener did not proxy HTTPS: {fixed_reply!r}")
+    status, deleted = call("DELETE",
+                           f"/api/transport/listeners/{mismatch_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mismatch HTTPS listener delete failed: {deleted}")
+if imported_cert_id:
+    status, deleted_cert = call(
+        "DELETE", f"/api/tls/certificates/{imported_cert_id}")
+    check(status == 200 and deleted_cert.get("ok") is True,
+          f"imported certificate delete failed: {status} {deleted_cert}")
+    status, missing_cert = call(
+        "GET", f"/api/tls/certificates/{imported_cert_id}")
+    check(status == 404, f"deleted imported certificate still resolves: {status}")
+https_server.shutdown()
+https_server.server_close()
 
 forward_server.shutdown()
 forward_server.server_close()

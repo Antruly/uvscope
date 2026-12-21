@@ -392,15 +392,19 @@ New listener fields:
   `host:port`. Hostnames, IPv4 and IPv6 are resolved asynchronously with `uv_getaddrinfo`.
 - `sniff` (default `false`): parse forwarded TCP streams for cleartext HTTP and TLS ClientHello
   metadata. UDP listeners accept the flag but do not parse datagrams.
-- `intercept` (default `""`): `""`, `"https"` or `"mysql-tls"`. Only `""` is implemented in this
-  release: `POST .../start` (and `POST` with `start: true`) fails with
-  `intercept mode not implemented yet` while the listener stays in `error`. UDP interception is
-  rejected during validation.
+- `intercept` (default `""`): `""`, `"https"` or `"mysql-tls"`. `"https"` runs HTTPS
+  man-in-the-middle interception (see below). `"mysql-tls"` is reserved: `POST .../start` (and
+  `POST` with `start: true`) fails with `intercept mode not implemented yet` while the listener
+  stays in `error`. Any non-empty `intercept` requires `transport: "tcp"` and an upstream
+  `forwardHost`/`forwardPort` target; missing targets return
+  `intercept requires an upstream forward target`. UDP interception is rejected during validation.
 - `cacheLimitBytes`: capture cache byte budget, 65536–536870912 (default 4 MiB). Changing it via
   `PATCH` updates the running in-process cache immediately and evicts oldest entries if needed.
-- `certId`, `certPem`, `keyPem`, `hasCertKey`: reserved for interception (stage 2/3). Custom PEM
-  pairs are stored under `<data>/listeners/<id>/` with mode 0600 and are never returned by the API;
-  `certId` and custom PEM are mutually exclusive.
+- `certId`, `certPem`, `keyPem`, `hasCertKey`: server certificate material for `intercept: "https"`.
+  Custom PEM pairs are stored under `<data>/listeners/<id>/` with mode 0600; `certId` and custom
+  PEM are mutually exclusive and a `certId` must reference a managed certificate. The API never
+  returns PEM or private key material; `hasCertKey` reports whether certificate material was
+  configured (`certId` or custom PEM; `false` for an ephemeral certificate).
 
 TCP forwarding: on accept the listener resolves and connects to the upstream asynchronously with a
 5-second timeout. DNS/connect failures or a refused connection record an `error` session event,
@@ -423,6 +427,48 @@ With `sniff: true` on a forwarding TCP listener:
   listener host when the header is missing; `url` is `http://<host><target>`. Parsing failures stop
   sniffing that direction without affecting forwarding.
 - Other protocols (binary or unknown) are forwarded unchanged and produce no capture or TLS event.
+
+HTTPS interception (`intercept: "https"`): on accept the listener terminates TLS with the client,
+dials the upstream and relays decrypted plaintext between the two TLS sessions. Certificate
+resolution happens once when the listener starts (and is cached for that listener lifetime):
+
+1. `certId` non-empty: reads `<data>/certs/<id>/cert.pem` and `key.pem` from the managed
+   certificate store. A missing or unreadable certificate fails the start with
+   `certificate not found: <id>`.
+2. `certPem`/`keyPem` non-empty: uses the provided PEM pair. Both must be present.
+3. Both empty: generates a temporary self-signed RSA 2048 certificate (`CN=localhost`, SAN
+   `DNS:localhost, IP:127.0.0.1, IP:::1`, 7 days, SHA-256, `serverAuth` EKU). It is never written
+   to the database or returned by any API response.
+
+The certificate and private key must parse and match; parse errors and mismatches fail the start
+with an error mentioning the certificate/key and leave the listener in `error`. For
+`isolated: true`, `certId` is resolved in the parent and the PEM pair is passed to the child over
+the private local IPC channel; the child never needs the certificate directory.
+
+TLS behavior:
+
+- Client side: TLS 1.2/1.3 server handshake with 10-second timeout. ALPN selects only `http/1.1`
+  when the client offers it; clients with no ALPN (or only `h2`) still complete the handshake
+  without negotiating a protocol. On success the listener and session event logs receive
+  `{type: "tls-ready", sessionId, version, alpn, sni}`.
+- Upstream side: the existing asynchronous TCP connect (5-second timeout) is followed by a TLS
+  client handshake (10-second timeout) with SNI set to `forwardHost` when it is a hostname.
+  Upstream certificate verification is intentionally disabled (`VERIFY_NONE`) because this is a
+  local debugging proxy. Failures record a session `error` event mentioning `upstream tls` and
+  close both sides.
+- Decrypted relay: plaintext is relayed full-duplex with one in-flight write per direction and the
+  same 1 MiB queue limit as plain forwarding. Either side's EOF or error tears down both TLS
+  sessions and sockets. Listener stop/remove closes every active HTTPS session; a handshake
+  failure (for example a plaintext client or binary bytes sent to the HTTPS port) records a
+  session `error` event, closes that session and leaves the listener `listening`.
+- Traffic log and session byte counters record **decrypted plaintext** for `intercept: "https"`:
+  `c2s`/`s2c` traffic payloads, session `recv`/`send` events and `receivedBytes`/`sentBytes` are
+  plaintext bytes, not TLS ciphertext. Ordinary TCP forwarding records raw wire bytes.
+- With `sniff: true`, decrypted plaintext is fed to the HTTP/1.x parser and paired exchanges become
+  `https` captures (`category: "https"`, `scheme: "https"`, `url: "https://" + host + target`,
+  `summary: "<METHOD> https://<host><target>"`, same remaining fields as `plain-http`). Non-HTTP
+  plaintext is relayed normally without a capture, and parse failures never affect forwarding.
+  With `sniff: false`, no captures are produced (traffic still logs plaintext).
 
 UDP forwarding: each client address gets its own upstream UDP socket (resolved asynchronously).
 Client datagrams are forwarded upstream and upstream replies return to the original client.

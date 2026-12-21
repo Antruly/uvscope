@@ -92,6 +92,7 @@ original byte count; `truncated` means the retained sample is shorter than `leng
 | `datagram` | `peer`, `partial`, `payload` |
 | `sent` | `peer`, `payload` (UDP send succeeded, including forwarded replies) |
 | `tls-hello` | `sessionId`, `sni`, `alpn[]`, `version` (forwarded TLS ClientHello metadata) |
+| `tls-ready` | `sessionId`, `version`, `alpn`, `sni` (HTTPS interception handshake succeeded; `alpn` is the selected protocol string or `""`, `sni` is the ClientHello SNI or `""`) |
 
 Per-session events (`.../sessions/:sid/events`) use the same envelope:
 
@@ -104,11 +105,15 @@ Per-session events (`.../sessions/:sid/events`) use the same envelope:
 | `peer-closed` | `fin` |
 | `error` | `error` |
 | `tls-hello` | `sessionId`, `sni`, `alpn[]`, `version` |
+| `tls-ready` | `sessionId`, `version`, `alpn`, `sni` (HTTPS interception only) |
 
 `peer` is `"host:port"`. UDP datagrams also report `partial` when the datagram was clipped at the
 receive buffer size. A forwarding listener keeps `state: "listening"` when an upstream dial fails;
 the failure is recorded as a session `error` event. `tls-hello` is emitted at most once per
 connection after the ClientHello is fully parsed, and sniffing stops for that connection.
+`tls-ready` is emitted once for an HTTPS interception session after the client-side TLS handshake
+succeeds, with the negotiated TLS version, selected ALPN protocol string (empty when none) and the
+ClientHello SNI (empty when absent).
 
 ### Traffic ring
 
@@ -128,6 +133,9 @@ nextSeq}`. Each event has:
 - `direction` is `c2s` (client to upstream) or `s2c` (upstream to client).
 - For TCP forwarding `sessionId` is the accepted session id. For UDP forwarding it is the client
   `host:port` key.
+- For `intercept: "https"`, traffic events (and per-session `recv`/`send` payloads and byte
+  counters) contain the decrypted plaintext, not TLS ciphertext. Plain TCP/UDP forwarding records
+  the raw wire bytes.
 - The payload object is the same binary-safe shape as the payload objects above, sampled at 16 KiB.
 - `firstSeq` is the oldest retained event sequence (0 when empty); `nextSeq` is the newest assigned
   sequence (0 when the ring has never received an event or was cleared). Events with
@@ -149,18 +157,22 @@ The common fields on every capture are:
 | `truncated` | True when a header/body sample was trimmed |
 | `bytes` | Original request + response body byte count |
 
-Stage 1 records only `plain-http` (cleartext HTTP/1.x forwarded with `sniff: true`); the other
-three categories are reserved for later interception phases and are reported as `0` in
-`categories`. Capture fields may be added within 1.x but existing names and types are stable.
+Cleartext HTTP/1.x forwarding with `sniff: true` records `plain-http`. HTTPS interception
+(`intercept: "https"` with `sniff: true`) records `https` captures from the decrypted plaintext,
+using the same fields as `plain-http` with `category: "https"`, `scheme: "https"`,
+`url: "https://" + host + target` and `summary: "<METHOD> https://<host><target>"`. The remaining
+categories (`mysql-tls`, `plain-mysql`) are reserved for later interception phases and are
+reported as `0` in `categories`. Capture fields may be added within 1.x but existing names and
+types are stable.
 
-A `plain-http` capture adds:
+A `plain-http` / `https` capture adds:
 
 | Field | Meaning |
 | --- | --- |
 | `method` | Request method |
-| `scheme` | `"http"` |
+| `scheme` | `"http"` for plain-http, `"https"` for https interception |
 | `host` | Request `Host` header value (including port when present), or listener host |
-| `url` | `"http://" + host + target` (or the absolute target when the request used one) |
+| `url` | `"<scheme>://" + host + target` (or the absolute target when the request used one) |
 | `path` | Request target (path plus query) |
 | `status` | Response status code |
 | `requestHeaders` / `responseHeaders` | Arrays of `{name, value}` in wire order |
@@ -172,7 +184,9 @@ A `plain-http` capture adds:
 The list endpoint omits `requestHeaders`, `responseHeaders`, `requestBody` and `responseBody` from
 each item; fetch `.../captures/:cid` for the complete object. Export with `?format=json` returns
 the pretty-printed capture object (including those fields) as an attachment; `?format=text`
-returns a plain-text rendering. Unpaired requests at connection EOF are not stored.
+returns a plain-text rendering. Unpaired requests at connection EOF are not stored. For `https`
+captures, non-HTTP decrypted plaintext produces no capture and parse failures never affect
+forwarding; with `sniff: false` no captures are produced.
 
 ### Capture cache limits
 
