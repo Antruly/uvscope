@@ -2255,9 +2255,11 @@ void Application::register_debug_routes() {
     std::uint64_t first_seq = first_page.value("firstSeq", std::uint64_t{0});
     std::uint64_t snapshot_last = first_page.value("nextSeq", std::uint64_t{0});
     std::uint64_t effective_after = requested_after;
+    bool reset_stream = false;
     // A clear resets seq to 1; if the client reconnects with a cursor past
     // the current ring, resend from the start instead of dropping everything.
     if (requested_after > snapshot_last) {
+      reset_stream = true;
       effective_after = 0;
       first_page = transport_->listener_traffic(listener_id, 0, kPageLimit);
       if (!first_page.value("ok", false)) {
@@ -2271,6 +2273,7 @@ void Application::register_debug_routes() {
                   {"listenerId", listener_id},
                   {"firstSeq", first_seq},
                   {"nextSeq", snapshot_last}});
+    if (reset_stream) send_json_ws({{"type", "cleared"}});
     std::uint64_t last_sent_seq = effective_after;
     std::uint64_t cursor = effective_after;
     auto page = first_page;
