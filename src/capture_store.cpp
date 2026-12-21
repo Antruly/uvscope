@@ -117,7 +117,8 @@ std::string CaptureStore::search_text(const nlohmann::json& detail,
   std::string out;
   append_lower(out, extra);
   if (detail.is_object()) {
-    for (const char* key : {"summary", "url", "sql", "host", "path", "method"}) {
+    for (const char* key : {"summary", "url", "sql", "host", "path", "method",
+                             "errorMessage", "command", "database"}) {
       if (detail.contains(key) && detail[key].is_string()) {
         append_lower(out, detail[key].get<std::string>());
       }
@@ -129,6 +130,7 @@ std::string CaptureStore::search_text(const nlohmann::json& detail,
       if (detail.contains(key)) append_search_json(out, detail[key], 0);
     }
     if (detail.contains("body")) append_search_json(out, detail["body"], 0);
+    if (detail.contains("columns")) append_search_json(out, detail["columns"], 0);
   }
   return out;
 }

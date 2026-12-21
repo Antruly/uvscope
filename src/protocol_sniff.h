@@ -102,7 +102,7 @@ bool looks_like_http_method_prefix(const std::string& bytes);
 
 // Classifies the first bytes of a forwarded stream. TLS starts with a
 // handshake record (0x16); cleartext HTTP starts with a known method token.
-enum class ForwardProtocol { NeedMore, Tls, Http, Other };
+enum class ForwardProtocol { NeedMore, Tls, Http, Mysql, Other };
 ForwardProtocol classify_forward_prefix(const std::string& bytes);
 
 enum class HttpPrefix { NeedMore, Http, Other };

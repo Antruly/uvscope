@@ -3,6 +3,7 @@
 #include "listener_child.h"
 #include "capture_store.h"
 #include "mitm_certs.h"
+#include "mysql_protocol.h"
 #include "protocol_sniff.h"
 
 #include <algorithm>
@@ -208,6 +209,12 @@ struct TransportManager::Impl {
     bool req_failed = false;
     bool resp_failed = false;
     Http1ExchangeTracker tracker;
+    // Plain MySQL sniff state (loop thread only).
+    std::unique_ptr<MysqlFramer> mysql_c2s_framer;
+    std::unique_ptr<MysqlFramer> mysql_s2c_framer;
+    std::unique_ptr<MysqlConversationParser> mysql_parser;
+    std::string mysql_category = "plain-mysql";
+    bool mysql_failed = false;
     // HTTPS interception state (loop thread only).
     SSL_CTX* server_ctx = nullptr;
     SSL_CTX* upstream_ctx_ssl = nullptr;
@@ -1524,9 +1531,59 @@ struct TransportManager::Impl {
     process_http_messages(fs, false, *fs->resp_parser);
   }
 
+  void flush_mysql_captures(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || !fs->mysql_parser) return;
+    auto results = fs->mysql_parser->take_results();
+    if (results.empty()) return;
+    std::lock_guard<std::mutex> lock(state_mutex);
+    auto listener = listener_locked(fs->listener_id);
+    if (!listener) return;
+    for (const auto& result : results) {
+      CaptureDraft draft =
+          build_mysql_capture_draft(result, fs->session_id, fs->mysql_category);
+      listener->captures.add_mysql(draft);
+    }
+  }
+
+  void feed_mysql_side(const std::shared_ptr<ForwardSession>& fs,
+                       bool from_client, const std::string& bytes) {
+    if (!fs || fs->mysql_failed || !fs->mysql_parser || bytes.empty()) return;
+    MysqlFramer& framer =
+        from_client ? *fs->mysql_c2s_framer : *fs->mysql_s2c_framer;
+    framer.feed(bytes.data(), bytes.size());
+    if (framer.failed()) {
+      fs->mysql_failed = true;
+      return;
+    }
+    auto packets = framer.take_packets();
+    for (const auto& packet : packets) {
+      if (from_client) {
+        fs->mysql_parser->on_client_packet(packet);
+      } else {
+        fs->mysql_parser->on_server_packet(packet);
+      }
+    }
+    if (fs->mysql_parser->failed()) fs->mysql_failed = true;
+    flush_mysql_captures(fs);
+  }
+
+  void begin_mysql_sniff(const std::shared_ptr<ForwardSession>& fs,
+                         const std::string& category) {
+    if (!fs) return;
+    fs->mysql_category = category;
+    fs->mysql_c2s_framer = std::make_unique<MysqlFramer>();
+    fs->mysql_s2c_framer = std::make_unique<MysqlFramer>();
+    fs->mysql_parser = std::make_unique<MysqlConversationParser>();
+    fs->mysql_failed = false;
+  }
+
   void sniff_c2s(const std::shared_ptr<ForwardSession>& fs,
                  const std::string& bytes) {
     if (!fs->sniff) return;
+    if (fs->protocol == ForwardProtocol::Mysql) {
+      feed_mysql_side(fs, true, bytes);
+      return;
+    }
     if (fs->protocol == ForwardProtocol::Tls) {
       if (fs->tls_reported) return;
       fs->tls.feed(bytes.data(), bytes.size());
@@ -1597,6 +1654,10 @@ struct TransportManager::Impl {
   void sniff_s2c(const std::shared_ptr<ForwardSession>& fs,
                  const std::string& bytes) {
     if (!fs->sniff) return;
+    if (fs->protocol == ForwardProtocol::Mysql) {
+      feed_mysql_side(fs, false, bytes);
+      return;
+    }
     if (fs->protocol == ForwardProtocol::Http) {
       feed_http_s2c(fs, bytes);
       return;
@@ -1606,6 +1667,29 @@ struct TransportManager::Impl {
       fs->pending_s2c.append(bytes);
     } else {
       fs->pending_s2c.clear();
+      fs->prefix.clear();
+      fs->protocol = ForwardProtocol::Other;
+      return;
+    }
+    // MySQL servers speak first: a server greeting is a packet whose payload
+    // starts with protocol version 10 (0x0a) and whose sequence byte is 0.
+    if (fs->pending_s2c.size() >= 5 &&
+        static_cast<unsigned char>(fs->pending_s2c[3]) == 0 &&
+        static_cast<unsigned char>(fs->pending_s2c[4]) == 0x0a) {
+      const std::size_t greeting_len =
+          static_cast<std::size_t>(static_cast<unsigned char>(fs->pending_s2c[0])) |
+          (static_cast<std::size_t>(static_cast<unsigned char>(fs->pending_s2c[1])) << 8) |
+          (static_cast<std::size_t>(static_cast<unsigned char>(fs->pending_s2c[2])) << 16);
+      if (greeting_len >= 1 && greeting_len <= kMaxSniffPendingBytes) {
+        fs->protocol = ForwardProtocol::Mysql;
+        begin_mysql_sniff(fs, "plain-mysql");
+        std::string c2s_pending = std::move(fs->prefix);
+        fs->prefix.clear();
+        std::string s2c_pending = std::move(fs->pending_s2c);
+        fs->pending_s2c.clear();
+        if (!c2s_pending.empty()) feed_mysql_side(fs, true, c2s_pending);
+        if (!s2c_pending.empty()) feed_mysql_side(fs, false, s2c_pending);
+      }
     }
   }
 

@@ -2014,6 +2014,435 @@ if imported_cert_id:
 https_server.shutdown()
 https_server.server_close()
 
+# ---------------------------------------------------------------------------
+# 6c. MySQL protocol support (plain sniff, then mysql-tls in 6d).
+# ---------------------------------------------------------------------------
+MYSQL_CAP_PROTOCOL_41 = 0x00000200
+MYSQL_CAP_SECURE_CONNECTION = 0x00008000
+MYSQL_CAP_PLUGIN_AUTH = 0x00080000
+MYSQL_CAP_SSL = 0x00000800
+MYSQL_CLIENT_CAPS = (MYSQL_CAP_PROTOCOL_41 | MYSQL_CAP_SECURE_CONNECTION |
+                     MYSQL_CAP_PLUGIN_AUTH)
+MYSQL_EOF = b"\xfe\x00\x00\x02\x00"
+
+
+def mysql_lenenc_int(value):
+    if value < 0xfb:
+        return bytes([value])
+    if value <= 0xffff:
+        return b"\xfc" + value.to_bytes(2, "little")
+    if value <= 0xffffff:
+        return b"\xfd" + value.to_bytes(3, "little")
+    return b"\xfe" + value.to_bytes(8, "little")
+
+
+def mysql_lenenc_bytes(value):
+    return mysql_lenenc_int(len(value)) + value
+
+
+def mysql_packet(seq, payload):
+    return (len(payload).to_bytes(3, "little") + bytes([seq & 0xff]) + payload)
+
+
+def mysql_recv_exact(sock, size):
+    data = b""
+    while len(data) < size:
+        chunk = sock.recv(size - len(data))
+        if not chunk:
+            raise EOFError("mysql connection closed")
+        data += chunk
+    return data
+
+
+def mysql_read_packet(sock):
+    header = mysql_recv_exact(sock, 4)
+    length = int.from_bytes(header[:3], "little")
+    seq = header[3]
+    payload = mysql_recv_exact(sock, length) if length else b""
+    return seq, payload
+
+
+def mysql_greeting(tls_capable=True):
+    flags = MYSQL_CLIENT_CAPS | (MYSQL_CAP_SSL if tls_capable else 0)
+    out = bytearray()
+    out.append(0x0a)
+    out += b"8.0.36-mock\x00"
+    out += (42).to_bytes(4, "little")
+    out += b"12345678"
+    out.append(0)
+    out += (flags & 0xffff).to_bytes(2, "little")
+    out.append(0x21)
+    out += (0x0002).to_bytes(2, "little")
+    out += ((flags >> 16) & 0xffff).to_bytes(2, "little")
+    out.append(21)
+    out += b"\x00" * 10
+    out += b"abcdefghijkl\x00"
+    out += b"mysql_native_password\x00"
+    return bytes(out)
+
+
+def mysql_ssl_request(caps):
+    out = bytearray()
+    out += (caps | MYSQL_CAP_SSL).to_bytes(4, "little")
+    out += (16 * 1024 * 1024).to_bytes(4, "little")
+    out.append(0x21)
+    out += b"\x00" * 23
+    return bytes(out)
+
+
+def mysql_handshake_response(caps):
+    out = bytearray()
+    out += (caps & ~MYSQL_CAP_SSL).to_bytes(4, "little")
+    out += (16 * 1024 * 1024).to_bytes(4, "little")
+    out.append(0x21)
+    out += b"\x00" * 23
+    out += b"root\x00"
+    out += b"\x00"
+    out += b"mysql_native_password\x00"
+    return bytes(out)
+
+
+def mysql_ok(affected=0, last_id=0, warnings=0):
+    return (b"\x00" + mysql_lenenc_int(affected) + mysql_lenenc_int(last_id) +
+            b"\x02\x00" + warnings.to_bytes(2, "little"))
+
+
+def mysql_err(code, message):
+    return (b"\xff" + code.to_bytes(2, "little") + b"#42000" +
+            message.encode("utf-8"))
+
+
+def mysql_coldef(name):
+    encoded = name if isinstance(name, bytes) else name.encode("utf-8")
+    return (mysql_lenenc_bytes(b"def") + mysql_lenenc_bytes(b"") +
+            mysql_lenenc_bytes(b"") + mysql_lenenc_bytes(b"") +
+            mysql_lenenc_bytes(encoded) + mysql_lenenc_bytes(encoded) +
+            b"\x0c\x21\x00" + (255).to_bytes(4, "little") + b"\xfd\x00\x00\x00\x00\x00")
+
+
+def mysql_row(values):
+    return b"".join(mysql_lenenc_bytes(v if isinstance(v, bytes) else str(v).encode())
+                    for v in values)
+
+
+def mysql_parse_lenenc_int(data, pos):
+    first = data[pos]
+    if first < 0xfb:
+        return first, pos + 1
+    if first == 0xfc:
+        return int.from_bytes(data[pos + 1:pos + 3], "little"), pos + 3
+    if first == 0xfd:
+        return int.from_bytes(data[pos + 1:pos + 4], "little"), pos + 4
+    if first == 0xfe:
+        return int.from_bytes(data[pos + 1:pos + 9], "little"), pos + 9
+    return None, pos + 1
+
+
+def mysql_parse_row(data):
+    pos = 0
+    values = []
+    while pos < len(data):
+        if data[pos] == 0xfb:
+            values.append(None)
+            pos += 1
+            continue
+        length, pos = mysql_parse_lenenc_int(data, pos)
+        values.append(data[pos:pos + length].decode("utf-8", "replace"))
+        pos += length
+    return values
+
+
+def mysql_parse_coldef_name(data):
+    pos = 0
+    name = ""
+    for index in range(6):
+        length, pos = mysql_parse_lenenc_int(data, pos)
+        field = data[pos:pos + length]
+        pos += length
+        if index == 4:
+            name = field.decode("utf-8", "replace")
+    return name
+
+
+def mysql_read_response(sock):
+    seq, first = mysql_read_packet(sock)
+    if not first:
+        return {"kind": "empty"}
+    if first[0] == 0x00:
+        affected, pos = mysql_parse_lenenc_int(first, 1)
+        last_id, pos = mysql_parse_lenenc_int(first, pos)
+        warnings = int.from_bytes(first[pos + 2:pos + 4], "little") if len(first) >= pos + 4 else 0
+        return {"kind": "ok", "affectedRows": affected, "lastInsertId": last_id,
+                "warnings": warnings}
+    if first[0] == 0xff:
+        code = int.from_bytes(first[1:3], "little")
+        pos = 3
+        if len(first) > pos and first[pos:pos + 1] == b"#":
+            pos += 6
+        return {"kind": "err", "errorCode": code,
+                "message": first[pos:].decode("utf-8", "replace")}
+    column_count = first[0]
+    columns = []
+    for _ in range(column_count):
+        _, payload = mysql_read_packet(sock)
+        columns.append(mysql_parse_coldef_name(payload))
+    _, terminator = mysql_read_packet(sock)
+    rows = []
+    while True:
+        _, payload = mysql_read_packet(sock)
+        if payload and payload[0] == 0xfe and len(payload) < 9:
+            break
+        rows.append(mysql_parse_row(payload))
+    return {"kind": "result", "columns": columns, "rows": rows}
+
+
+def mysql_send_query(sock, sql, seq=0):
+    sock.sendall(mysql_packet(seq, b"\x03" + sql.encode("utf-8")))
+
+
+def mysql_login(sock, use_tls=False, ssl_context=None, server_hostname=None,
+                tls_after_greeting=False):
+    mseq, greeting = mysql_read_packet(sock)
+    if not greeting or greeting[0] != 0x0a:
+        raise RuntimeError(f"unexpected mysql greeting: {greeting!r}")
+    if use_tls:
+        sock.sendall(mysql_packet(mseq + 1, mysql_ssl_request(MYSQL_CLIENT_CAPS)))
+        if tls_after_greeting:
+            return sock
+        sock = (ssl_context or ssl._create_unverified_context()).wrap_socket(
+            sock, server_hostname=server_hostname)
+        sock.sendall(mysql_packet(mseq + 2, mysql_handshake_response(MYSQL_CLIENT_CAPS)))
+    else:
+        sock.sendall(mysql_packet(mseq + 1, mysql_handshake_response(MYSQL_CLIENT_CAPS)))
+    _, reply = mysql_read_packet(sock)
+    if not reply or reply[0] != 0x00:
+        raise RuntimeError(f"mysql auth failed: {reply!r}")
+    return sock
+
+
+class MockMysqlServer:
+    def __init__(self, certfile=None, keyfile=None, tls_support=True):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(16)
+        self.port = self.sock.getsockname()[1]
+        self.received = []
+        self.tls_support = tls_support
+        self.ssl_context = None
+        if certfile and keyfile:
+            self.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            self.ssl_context.load_cert_chain(certfile, keyfile)
+        self.stopped = False
+        self.thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.stopped = True
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _accept_loop(self):
+        while not self.stopped:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        try:
+            conn.settimeout(10)
+            conn.sendall(mysql_packet(0, mysql_greeting(self.tls_support and
+                                                        self.ssl_context is not None)))
+            seq, payload = mysql_read_packet(conn)
+            if len(payload) == 32 and (int.from_bytes(payload[:4], "little") &
+                                       MYSQL_CAP_SSL):
+                if self.ssl_context is None:
+                    return
+                conn = self.ssl_context.wrap_socket(conn, server_side=True)
+                seq, payload = mysql_read_packet(conn)
+            conn.sendall(mysql_packet((seq + 1) & 0xff, mysql_ok()))
+            while not self.stopped:
+                seq, payload = mysql_read_packet(conn)
+                if not payload:
+                    continue
+                command = payload[0]
+                body = payload[1:]
+                next_seq = (seq + 1) & 0xff
+                if command == 0x01:
+                    break
+                if command == 0x02:
+                    self.received.append(("init_db", body.decode("utf-8", "replace")))
+                    conn.sendall(mysql_packet(next_seq, mysql_ok()))
+                    continue
+                if command != 0x03:
+                    conn.sendall(mysql_packet(next_seq, mysql_ok()))
+                    continue
+                sql = body.decode("utf-8", "replace")
+                self.received.append(("query", sql))
+                if sql == "SELECT 1":
+                    cur = next_seq
+                    conn.sendall(mysql_packet(cur, b"\x01"))
+                    conn.sendall(mysql_packet((cur + 1) & 0xff, mysql_coldef(b"1")))
+                    conn.sendall(mysql_packet((cur + 2) & 0xff, MYSQL_EOF))
+                    conn.sendall(mysql_packet((cur + 3) & 0xff, mysql_row([b"1"])))
+                    conn.sendall(mysql_packet((cur + 4) & 0xff, MYSQL_EOF))
+                elif sql == "SELECT a, b":
+                    cur = next_seq
+                    conn.sendall(mysql_packet(cur, b"\x02"))
+                    conn.sendall(mysql_packet((cur + 1) & 0xff, mysql_coldef(b"a")))
+                    conn.sendall(mysql_packet((cur + 2) & 0xff, mysql_coldef(b"b")))
+                    conn.sendall(mysql_packet((cur + 3) & 0xff, MYSQL_EOF))
+                    conn.sendall(mysql_packet((cur + 4) & 0xff, mysql_row([b"1", b"2"])))
+                    conn.sendall(mysql_packet((cur + 5) & 0xff, mysql_row([b"3", b"4"])))
+                    conn.sendall(mysql_packet((cur + 6) & 0xff, MYSQL_EOF))
+                elif sql == "SELECT bad":
+                    conn.sendall(mysql_packet(next_seq, mysql_err(1064, "syntax error")))
+                elif sql.upper().startswith("INSERT"):
+                    conn.sendall(mysql_packet(
+                        next_seq, mysql_ok(affected=2, last_id=7, warnings=1)))
+                else:
+                    conn.sendall(mysql_packet(next_seq, mysql_ok()))
+        except (OSError, EOFError, ssl.SSLError, ValueError):
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def traffic_bytes(events, direction):
+    data = b""
+    for item in events:
+        if item.get("direction") != direction:
+            continue
+        payload = item.get("payload", {})
+        try:
+            data += bytes.fromhex(payload.get("hex", "").replace(" ", ""))
+        except ValueError:
+            pass
+    return data
+
+
+# 6c-1. Plain MySQL sniffing through a forwarding listener.
+mysql_plain_server = MockMysqlServer(tls_support=False)
+mysql_plain_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-plain", "host": "127.0.0.1",
+    "port": mysql_plain_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_plain_server.port, "sniff": True, "start": True,
+})
+mysql_plain_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_plain_listener),
+      f"plain MySQL listener create failed: {created}")
+if mysql_plain_listener:
+    check(wait_listener(mysql_plain_listener), "plain MySQL listener did not start")
+    try:
+        sock = mysql_login(socket.create_connection(("127.0.0.1", mysql_plain_port),
+                                                    timeout=5))
+        mysql_send_query(sock, "SELECT 1")
+        rs = mysql_read_response(sock)
+        check(rs.get("kind") == "result" and rs.get("rows") == [["1"]] and
+              rs.get("columns") == ["1"],
+              f"plain MySQL SELECT 1 response wrong: {rs}")
+        mysql_send_query(sock, "INSERT INTO t VALUES (1), (2)")
+        insert_reply = mysql_read_response(sock)
+        check(insert_reply.get("kind") == "ok" and
+              insert_reply.get("affectedRows") == 2,
+              f"plain MySQL INSERT response wrong: {insert_reply}")
+        mysql_send_query(sock, "SELECT bad")
+        bad_reply = mysql_read_response(sock)
+        check(bad_reply.get("kind") == "err" and
+              bad_reply.get("errorCode") == 1064 and
+              bad_reply.get("message") == "syntax error",
+              f"plain MySQL ERR response wrong: {bad_reply}")
+        sock.sendall(mysql_packet(0, b"\x02mydb"))
+        init_reply = mysql_read_response(sock)
+        check(init_reply.get("kind") == "ok", f"plain MySQL COM_INIT_DB failed: {init_reply}")
+        sock.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
+                  f"?category=plain-mysql"
+        )[1].get("total", 0) >= 4),
+            "plain MySQL captures were not recorded")
+        status, plain_caps = call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
+                  f"?category=plain-mysql&limit=50")
+        plain_items = plain_caps.get("captures", [])
+        by_sql = {item.get("sql", ""): item for item in plain_items}
+        select_cap = by_sql.get("SELECT 1", {})
+        insert_cap = by_sql.get("INSERT INTO t VALUES (1), (2)", {})
+        bad_cap = by_sql.get("SELECT bad", {})
+        init_cap = by_sql.get("", {})
+        check(status == 200 and plain_caps.get("categories", {}).get("plain-mysql", 0) >= 4 and
+              plain_caps.get("categories", {}).get("mysql-tls", 0) == 0,
+              f"plain MySQL categories wrong: {plain_caps.get('categories')}")
+        check(select_cap.get("command") == "query" and select_cap.get("ok") is True and
+              select_cap.get("rowCount") == 1 and select_cap.get("columnCount") == 1 and
+              select_cap.get("summary") == "SELECT 1" and
+              select_cap.get("columns") == ["1"],
+              f"plain MySQL SELECT 1 capture wrong: {select_cap}")
+        check(insert_cap.get("ok") is True and insert_cap.get("affectedRows") == 2 and
+              insert_cap.get("lastInsertId") == 7 and insert_cap.get("warnings") == 1,
+              f"plain MySQL INSERT capture wrong: {insert_cap}")
+        check(bad_cap.get("ok") is False and bad_cap.get("errorCode") == 1064 and
+              bad_cap.get("errorMessage") == "syntax error",
+              f"plain MySQL ERR capture wrong: {bad_cap}")
+        check(init_cap.get("command") == "init_db" and init_cap.get("database") == "mydb" and
+              init_cap.get("summary") == "USE mydb",
+              f"plain MySQL init_db capture wrong: {init_cap}")
+        check(("query", "SELECT 1") in mysql_plain_server.received and
+              ("query", "SELECT bad") in mysql_plain_server.received,
+              f"plain MySQL upstream did not see SQL: {mysql_plain_server.received}")
+        if select_cap.get("id"):
+            status, detail = call(
+                "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures/"
+                      f"{select_cap['id']}")
+            detail_cap = detail.get("capture", {})
+            check(status == 200 and detail_cap.get("category") == "plain-mysql" and
+                  detail_cap.get("sql") == "SELECT 1" and
+                  detail_cap.get("command") == "query" and
+                  detail_cap.get("rowCount") == 1 and
+                  detail_cap.get("columnCount") == 1 and
+                  detail_cap.get("columns") == ["1"] and
+                  detail_cap.get("requestBytes", 0) > 0 and
+                  detail_cap.get("responseBytes", 0) > 0 and
+                  "durationMs" in detail_cap,
+                  f"plain MySQL capture detail wrong: {detail_cap}")
+            export_request = urllib.request.Request(
+                base + f"/api/transport/listeners/{mysql_plain_listener}/captures/"
+                       f"{select_cap['id']}/export?format=text")
+            with opener.open(export_request, timeout=5) as export_response:
+                export_text = export_response.read().decode("utf-8")
+                check(export_response.status == 200 and
+                      "sql: SELECT 1" in export_text and
+                      "uvscope-capture-plain-mysql-" in
+                      export_response.headers.get("Content-Disposition", ""),
+                      f"plain MySQL text export wrong: {export_text!r}")
+        status, search = call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/captures"
+                  f"?category=plain-mysql&q=syntax")
+        check(status == 200 and search.get("total", 0) >= 1 and
+              search["captures"][0].get("sql") == "SELECT bad",
+              f"plain MySQL capture search failed: {search}")
+        status, traffic = call(
+            "GET", f"/api/transport/listeners/{mysql_plain_listener}/traffic?after=0")
+        c2s_plain = traffic_bytes(traffic.get("events", []), "c2s")
+        s2c_plain = traffic_bytes(traffic.get("events", []), "s2c")
+        check(status == 200 and b"SELECT 1" in c2s_plain and
+              b"syntax error" in s2c_plain,
+              f"plain MySQL traffic missing plaintext: c2s={c2s_plain[:80]!r}")
+    except Exception as error:
+        check(False, f"plain MySQL listener test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_plain_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"plain MySQL listener delete failed: {deleted}")
+mysql_plain_server.close()
+
 forward_server.shutdown()
 forward_server.server_close()
 alt_server.shutdown()
