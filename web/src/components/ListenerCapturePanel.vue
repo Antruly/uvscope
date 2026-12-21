@@ -2,8 +2,10 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import Icon from './Icon.vue'
 import ListenerCaptureDetail from './ListenerCaptureDetail.vue'
-import { del, errorMessage, get } from '../api'
+import { get, del, errorMessage } from '../api'
 import { formatBytes } from '../lib/binary'
+import { copyText } from '../lib/clipboard'
+import { downloadBlob } from '../lib/download'
 import {
   CACHE_LIMIT_DEFAULT_BYTES,
   type CaptureListResponse,
@@ -52,6 +54,7 @@ const detail = ref<CaptureRecord | null>(null)
 const detailLoading = ref(false)
 const detailError = ref('')
 const copying = ref(false)
+const copyingId = ref('')
 const exporting = ref<'' | 'json' | 'text'>('')
 const clearing = ref(false)
 
@@ -247,32 +250,6 @@ async function clearCaptures() {
   await refresh(true)
 }
 
-async function copyText(value: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(value)
-      return true
-    }
-  } catch {
-    // Fall through to the legacy execCommand path.
-  }
-  try {
-    const area = document.createElement('textarea')
-    area.value = value
-    area.setAttribute('readonly', '')
-    area.style.position = 'fixed'
-    area.style.top = '-1000px'
-    area.style.opacity = '0'
-    document.body.appendChild(area)
-    area.select()
-    const ok = document.execCommand('copy')
-    document.body.removeChild(area)
-    return ok
-  } catch {
-    return false
-  }
-}
-
 async function copyCapture() {
   if (!detail.value) return
   copying.value = true
@@ -284,6 +261,44 @@ async function copyCapture() {
     ui.notify('error', t('listeners.captures.copyFailed'))
   } finally {
     copying.value = false
+  }
+}
+
+async function copySql(value: string) {
+  if (!value) return
+  try {
+    const ok = await copyText(value)
+    if (ok) ui.notify('success', t('listeners.captures.sqlCopied'))
+    else ui.notify('error', t('listeners.captures.sqlCopyFailed'))
+  } catch {
+    ui.notify('error', t('listeners.captures.sqlCopyFailed'))
+  }
+}
+
+async function copyCaptureItem(capture: CaptureRecord) {
+  if (copyingId.value) return
+  copyingId.value = capture.id
+  try {
+    let record: CaptureRecord | null =
+      detail.value?.id === capture.id ? detail.value : null
+    if (!record) {
+      const response = await get<{ ok: boolean; capture?: CaptureRecord; error?: string }>(
+        `/api/transport/listeners/${encodeURIComponent(props.listenerId)}` +
+          `/captures/${encodeURIComponent(capture.id)}`,
+      )
+      if (!response.ok || !response.capture) {
+        ui.notify('error', t('listeners.captures.copyFailed'), response.error)
+        return
+      }
+      record = response.capture
+    }
+    const ok = await copyText(JSON.stringify(record, null, 2))
+    if (ok) ui.notify('success', t('listeners.captures.copied'))
+    else ui.notify('error', t('listeners.captures.copyFailed'))
+  } catch (err) {
+    ui.toastError(err, t('listeners.captures.copyFailed'))
+  } finally {
+    copyingId.value = ''
   }
 }
 
@@ -324,14 +339,7 @@ async function exportCapture(format: 'json' | 'text') {
     const filename =
       fileNameFromDisposition(response.headers.get('content-disposition') || '') ||
       `uvscope-capture-${capture.category}-${capture.id}.${format === 'text' ? 'txt' : 'json'}`
-    const href = URL.createObjectURL(blob)
-    const anchor = document.createElement('a')
-    anchor.href = href
-    anchor.download = filename
-    document.body.appendChild(anchor)
-    anchor.click()
-    document.body.removeChild(anchor)
-    window.setTimeout(() => URL.revokeObjectURL(href), 1000)
+    downloadBlob(filename, blob)
     ui.notify('success', t('listeners.captures.exported'), filename)
   } catch (err) {
     ui.toastError(err, t('listeners.captures.exportFailed'))
@@ -362,6 +370,7 @@ function resetState() {
   detail.value = null
   detailLoading.value = false
   detailError.value = ''
+  copyingId.value = ''
 }
 
 function startPolling() {
@@ -476,13 +485,16 @@ onBeforeUnmount(stopPolling)
           <span>{{ t('listeners.captures.loading') }}</span>
         </div>
         <div v-else-if="captures.length" class="capture-list">
-          <button
+          <div
             v-for="capture in captures"
             :key="capture.id"
-            type="button"
             class="capture-item"
             :class="{ 'capture-item--active': capture.id === selectedId }"
+            role="button"
+            tabindex="0"
             @click="selectCapture(capture)"
+            @keydown.enter.prevent="selectCapture(capture)"
+            @keydown.space.prevent="selectCapture(capture)"
           >
             <span class="capture-category" :class="`capture-category--${capture.category}`">
               {{ categoryLabel(capture.category) }}
@@ -493,7 +505,20 @@ onBeforeUnmount(stopPolling)
                 {{ formatTime(capture.at) }} · {{ formatBytes(capture.bytes) }} · {{ shortSession(capture.sessionId) }}
               </small>
             </span>
-          </button>
+            <button
+              type="button"
+              class="icon-button icon-button--sm capture-item__copy"
+              :title="t('listeners.captures.copyItem')"
+              :aria-label="t('listeners.captures.copyItem')"
+              :disabled="copyingId !== ''"
+              @click.stop="copyCaptureItem(capture)"
+              @keydown.enter.stop
+              @keydown.space.stop
+            >
+              <span v-if="copyingId === capture.id" class="spinner spinner--sm" />
+              <Icon v-else name="copy" :size="12" />
+            </button>
+          </div>
         </div>
         <div v-else class="session-empty capture-list-empty">
           <Icon name="filter" :size="18" />
@@ -517,6 +542,7 @@ onBeforeUnmount(stopPolling)
           :copying="copying"
           :exporting="exporting"
           @copy="copyCapture"
+          @copy-sql="copySql"
           @export="exportCapture"
         />
         <div v-else class="session-empty capture-detail-empty">
