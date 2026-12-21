@@ -28,12 +28,14 @@
 #include <web/uvcpp_ws_connection.h>
 #include <webapp/uvcpp_web_static.h>
 
+#include "capture_store.h"
 #include "certificate.h"
 #include "crypto.h"
 #include "firewall.h"
 #include "http_probe.h"
 #include "ipc.h"
 #include "net_probe.h"
+#include "protocol_sniff.h"
 #include "proxy_child.h"
 #include "secret_store.h"
 #include "tls_probe.h"
@@ -5231,6 +5233,188 @@ int Application::self_check() {
     routing_error.clear();
     check(!routing_config_from_json(unknown, all, &rejected, &routing_error),
           "a rule with an unknown group is rejected");
+  }
+
+  // Capture store invariants: FIFO byte-limit eviction and single-entry
+  // truncation inside the byte budget.
+  {
+    nlohmann::json payload = binary_json(std::string("\x00\xff" "A", 3), kTrafficSampleBytes);
+    check(payload.value("length", 0) == 3 && payload.value("truncated", true) == false &&
+              payload.value("encoding", std::string()) == "base64" &&
+              payload.contains("hex") && payload.contains("base64") &&
+              !payload.contains("text"),
+          "binary payload JSON is binary-safe");
+    CaptureStore ring(400);
+    nlohmann::json first = {{"category", "plain-http"},
+                            {"summary", "GET http://example.com/one"},
+                            {"url", "http://example.com/one"},
+                            {"bytes", 10}};
+    check(ring.add(first), "capture store accepts first entry");
+    const std::string first_id = first.value("id", std::string());
+    nlohmann::json second = {{"category", "plain-http"},
+                             {"summary", "GET http://example.com/two"},
+                             {"url", "http://example.com/two"},
+                             {"bytes", 10}};
+    nlohmann::json third = {{"category", "plain-mysql"},
+                            {"summary", "SELECT 1"},
+                            {"sql", "SELECT 1"},
+                            {"bytes", 10}};
+    check(ring.add(second), "capture store accepts second entry");
+    check(ring.add(third), "capture store accepts third entry");
+    check(ring.bytes() <= ring.limit_bytes(), "capture store byte total stays within limit");
+    nlohmann::json ignored;
+    check(!ring.get(first_id, &ignored), "capture store evicts the oldest entry first");
+    const std::string third_id = third.value("id", std::string());
+    check(ring.get(third_id, &ignored) && ring.list("", "", 100, 0).value("total", 0) >= 1,
+          "capture store keeps the newest entry");
+
+    CaptureStore bounded(kCaptureMinLimitBytes);
+    CaptureDraft draft;
+    draft.session_id = "selfcheck-session";
+    draft.summary = "POST http://example.com/big";
+    draft.fields = {{"method", "POST"}, {"scheme", "http"},
+                    {"host", "example.com"}, {"url", "http://example.com/big"},
+                    {"path", "/big"}, {"requestHeaders", nlohmann::json::array()},
+                    {"status", 200}, {"responseHeaders", nlohmann::json::array()},
+                    {"contentType", "text/plain"}, {"requestBytes", 5},
+                    {"responseBytes", 20000}, {"bytes", 20005},
+                    {"startedAt", now_iso8601()}, {"durationMs", 1}};
+    draft.request_body = "hello";
+    draft.response_body = std::string(20000, 'A');
+    check(bounded.add_http(draft), "large capture is trimmed into the byte limit");
+    nlohmann::json detail;
+    check(bounded.bytes() <= bounded.limit_bytes() && bounded.count() == 1 &&
+              bounded.bytes() == bounded.list("", "", 100, 0).value("totalBytes", 0),
+            "trimmed capture keeps the hard byte invariant");
+    const auto queried = bounded.list("plain-http", "example.com", 100, 0);
+    check(queried.value("total", 0) == 1 && queried.value("totalBytes", 0) <= bounded.limit_bytes() &&
+              queried["categories"].value("https", -1) == 0 &&
+              queried["categories"].value("mysql-tls", -1) == 0 &&
+              queried["categories"].value("plain-mysql", -1) == 0,
+          "capture query filters, searches and reports fixed categories");
+    if (queried["captures"].is_array() && !queried["captures"].empty()) {
+      const std::string cap_id = queried["captures"][0].value("id", std::string());
+      check(bounded.get(cap_id, &detail) && detail.value("truncated", false) &&
+                detail.contains("responseBody") &&
+                detail["responseBody"].value("truncated", false),
+            "trimmed capture is marked truncated and retains body metadata");
+    }
+  }
+
+  // HTTP/1.1 incremental parser: fragmentation, chunked encoding, keep-alive
+  // pipelining and binary bodies.
+  {
+    Http1Parser parser(true);
+    const std::string request =
+        "POST /submit?x=1 HTTP/1.1\r\nHost: example.com\r\nContent-Length: 5\r\n\r\nhello";
+    for (char c : request) parser.feed(&c, 1);
+    auto messages = parser.take_messages();
+    check(!parser.failed() && messages.size() == 1 &&
+              messages[0].method == "POST" && messages[0].target == "/submit?x=1" &&
+              messages[0].body == "hello" && messages[0].body_length == 5,
+          "HTTP parser handles a byte-fragmented header and body");
+
+    Http1Parser chunked(true);
+    const std::string chunk_request =
+        "POST /chunk HTTP/1.1\r\nHost: example.com\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "4\r\nWiki\r\n5\r\npedia\r\n0\r\n\r\n";
+    for (std::size_t i = 0; i < chunk_request.size(); i += 7) {
+      chunked.feed(chunk_request.data() + i, std::min<std::size_t>(7, chunk_request.size() - i));
+    }
+    auto chunk_messages = chunked.take_messages();
+    check(!chunked.failed() && chunk_messages.size() == 1 &&
+              chunk_messages[0].body == "Wikipedia",
+          "HTTP parser decodes chunked transfer encoding across reads");
+
+    Http1Parser pipeline(true);
+    const std::string two = "GET /one HTTP/1.1\r\nHost: a\r\n\r\nGET /two HTTP/1.1\r\nHost: a\r\n\r\n";
+    pipeline.feed(two.data(), two.size());
+    auto pipelined = pipeline.take_messages();
+    check(pipelined.size() == 2 && pipelined[0].target == "/one" &&
+              pipelined[1].target == "/two",
+          "HTTP parser handles two keep-alive requests in one read");
+
+    Http1Parser binary(true);
+    const std::string bin_head = "POST /bin HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n";
+    const std::string bin_body("\0\xff\nA", 4);
+    binary.feed(bin_head.data(), bin_head.size());
+    binary.feed(bin_body.data(), bin_body.size());
+    auto bin_messages = binary.take_messages();
+    check(bin_messages.size() == 1 && bin_messages[0].body == bin_body &&
+              bin_messages[0].body_length == 4,
+          "HTTP parser preserves binary bodies");
+
+    Http1Parser response(false);
+    const std::string resp =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok";
+    response.feed(resp.data(), resp.size());
+    auto resp_messages = response.take_messages();
+    check(resp_messages.size() == 1 && resp_messages[0].status == 200 &&
+              resp_messages[0].body == "ok",
+          "HTTP response parser handles Content-Length");
+
+    Http1Parser bad(true);
+    const std::string garbage("\x00\x01\x02not-http\r\n\r\n", 17);
+    bad.feed(garbage.data(), garbage.size());
+    check(bad.failed(), "malformed HTTP is rejected without throwing");
+  }
+
+  // TLS ClientHello sniffing from static byte vectors, including TCP and
+  // multi-record fragmentation.
+  {
+    static const unsigned char kHello[] = {
+        0x16, 0x03, 0x01, 0x00, 0x62, 0x01, 0x00, 0x00, 0x5e, 0x03, 0x03, 0x00,
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
+        0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+        0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x06, 0x13, 0x01,
+        0x13, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00, 0x10,
+        0x00, 0x0e, 0x00, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65,
+        0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c, 0x02, 0x68,
+        0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31, 0x00, 0x2b,
+        0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03};
+    TlsClientHelloParser fragmented;
+    for (std::size_t i = 0; i < sizeof(kHello); i += 5) {
+      fragmented.feed(reinterpret_cast<const char*>(kHello + i),
+                      std::min<std::size_t>(5, sizeof(kHello) - i));
+    }
+    const auto& hello = fragmented.result();
+    check(fragmented.status() == TlsClientHelloParser::Status::Parsed &&
+              hello.sni == "example.com" && hello.alpn.size() == 2 &&
+              hello.alpn[0] == "h2" && hello.alpn[1] == "http/1.1" &&
+              hello.version == "TLSv1.3",
+          "TLS ClientHello parser extracts SNI, ALPN and supported version from fragments");
+
+    static const unsigned char kSplitA[] = {
+        0x16, 0x03, 0x01, 0x00, 0x0a, 0x01, 0x00, 0x00, 0x5e, 0x03, 0x03, 0x00,
+        0x01, 0x02, 0x03};
+    static const unsigned char kSplitB[] = {
+        0x16, 0x03, 0x01, 0x00, 0x58, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a,
+        0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16,
+        0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x06,
+        0x13, 0x01, 0x13, 0x02, 0xc0, 0x2f, 0x01, 0x00, 0x00, 0x2f, 0x00, 0x00,
+        0x00, 0x10, 0x00, 0x0e, 0x00, 0x00, 0x0b, 0x65, 0x78, 0x61, 0x6d, 0x70,
+        0x6c, 0x65, 0x2e, 0x63, 0x6f, 0x6d, 0x00, 0x10, 0x00, 0x0e, 0x00, 0x0c,
+        0x02, 0x68, 0x32, 0x08, 0x68, 0x74, 0x74, 0x70, 0x2f, 0x31, 0x2e, 0x31,
+        0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03};
+    TlsClientHelloParser records;
+    records.feed(reinterpret_cast<const char*>(kSplitA), sizeof(kSplitA));
+    records.feed(reinterpret_cast<const char*>(kSplitB), sizeof(kSplitB));
+    check(records.status() == TlsClientHelloParser::Status::Parsed &&
+              records.result().sni == "example.com",
+          "TLS ClientHello parser reassembles multiple TLS handshake records");
+
+    TlsClientHelloParser not_tls;
+    const std::string http("GET / HTTP/1.1\r\n\r\n");
+    not_tls.feed(http.data(), http.size());
+    check(not_tls.status() == TlsClientHelloParser::Status::NotTls,
+          "TLS parser rejects plaintext HTTP as non-TLS");
+
+    TlsClientHelloParser malformed;
+    static const unsigned char kBad[] = {0x16, 0x03, 0x01, 0x7f, 0xff, 0x01};
+    malformed.feed(reinterpret_cast<const char*>(kBad), sizeof(kBad));
+    malformed.finish();
+    check(malformed.status() == TlsClientHelloParser::Status::Failed,
+          "malformed TLS ClientHello fails safely");
   }
 
   const auto temp = std::filesystem::temp_directory_path() / ("uvscope-selfcheck-" + random_hex(6));

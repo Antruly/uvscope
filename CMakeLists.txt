@@ -165,6 +165,7 @@ set(UVSCOPE_SOURCES
   src/main.cpp
   src/application.cpp
   src/auth.cpp
+  src/capture_store.cpp
   src/certificate.cpp
   src/certificate_manager.cpp
   src/command_seed.cpp
@@ -178,6 +179,7 @@ set(UVSCOPE_SOURCES
   src/net_probe.cpp
   src/preview_store.cpp
   src/process_manager.cpp
+  src/protocol_sniff.cpp
   src/quic_manager.cpp
   src/proxy_manager.cpp
   src/proxy_child.cpp
