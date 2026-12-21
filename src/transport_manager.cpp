@@ -3472,7 +3472,7 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
       return fail_start(cert_error.empty() ? "certificate could not be resolved"
                                            : cert_error);
     }
-    {
+    if (!config.isolated) {
       std::lock_guard<std::mutex> lock(impl_->state_mutex);
       listener->runtime_cert_pem = resolved.cert_pem;
       listener->runtime_key_pem = resolved.key_pem;
@@ -3542,6 +3542,9 @@ bool TransportManager::stop_listener(const std::string& id, std::string* error) 
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
     listener->state = "stopped";
     listener->stopped_at = now_iso8601();
+    listener->runtime_cert_pem.clear();
+    listener->runtime_key_pem.clear();
+    listener->runtime_ephemeral = false;
     return true;
   }
   if (!impl_->post_wait([this, id] { impl_->stop_listener_loop(id); })) {

@@ -1722,9 +1722,24 @@ if https_listener:
     check(b"https-ok-body" in after,
           f"HTTPS listener stopped serving after bad clients: {after!r}")
 
+    # Deleting the listener closes an active, idle keep-alive HTTPS session.
+    live_client = http.client.HTTPSConnection(
+        "127.0.0.1", https_port, context=ssl._create_unverified_context(), timeout=5)
+    live_client.request("GET", "/ok", headers={"Host": expected_host})
+    live_response = live_client.getresponse()
+    live_response.read()
     status, deleted = call("DELETE", f"/api/transport/listeners/{https_listener}")
     check(status == 200 and deleted.get("ok") is True,
           f"HTTPS ephemeral listener delete failed: {deleted}")
+    try:
+        live_client.request("GET", "/ok", headers={"Host": expected_host})
+        live_client.getresponse().read()
+        live_failed = False
+    except (OSError, http.client.HTTPException):
+        live_failed = True
+    finally:
+        live_client.close()
+    check(live_failed, "deleting the HTTPS listener left an active session open")
 
 # 6b-1b. An upstream that rejects TLS fails the session without hurting the listener.
 upstream_trap = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
