@@ -3966,10 +3966,15 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
       return false;
     }
     const auto snapshot = listener->child->snapshot();
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    listener->state = snapshot.value("state", std::string("listening"));
-    listener->error.clear();
-    listener->started_at = now_iso8601();
+    {
+      std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      listener->state = snapshot.value("state", std::string("listening"));
+      listener->error.clear();
+      listener->started_at = now_iso8601();
+    }
+    // A fresh child starts with an empty traffic ring and seq reset to 1.
+    // Notify live subscribers so they drop stale local entries/cursors.
+    impl_->emit_traffic(id, {{"type", "cleared"}});
     return true;
   }
   {
