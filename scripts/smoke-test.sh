@@ -768,6 +768,196 @@ def wait_until(predicate, timeout=5.0, interval=0.05):
     return False
 
 
+class SmokeWS:
+    """Minimal RFC 6455 client used for listener traffic assertions."""
+
+    def __init__(self, path, cookie=None, origin=None, timeout=5.0):
+        port = int(os.environ["PORT"])
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: 127.0.0.1:{port}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if origin is not None:
+            lines.append(f"Origin: {origin}")
+        if cookie is not None:
+            lines.append(f"Cookie: {cookie}")
+        self.sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        self.buf = b""
+        while b"\r\n\r\n" not in self.buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                break
+            self.buf += chunk
+        if b"\r\n\r\n" in self.buf:
+            head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        else:
+            head, self.buf = self.buf, b""
+        self.status = 0
+        if head.startswith(b"HTTP/"):
+            parts = head.split(b"\r\n", 1)[0].split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                self.status = int(parts[1])
+        self.messages = []
+        self.closed = False
+        self._parse()
+
+    def _send_frame(self, opcode, payload):
+        mask = os.urandom(4)
+        masked = bytes(payload[i] ^ mask[i % 4] for i in range(len(payload)))
+        length = len(payload)
+        if length < 126:
+            head = struct.pack("!BB", 0x80 | opcode, 0x80 | length)
+        elif length < 65536:
+            head = struct.pack("!BBH", 0x80 | opcode, 0x80 | 126, length)
+        else:
+            head = struct.pack("!BBQ", 0x80 | opcode, 0x80 | 127, length)
+        self.sock.sendall(head + mask + masked)
+
+    def _parse(self):
+        while len(self.buf) >= 2:
+            b1, b2 = self.buf[0], self.buf[1]
+            opcode = b1 & 0x0F
+            masked = (b2 >> 7) & 1
+            length = b2 & 0x7F
+            offset = 2
+            if length == 126:
+                if len(self.buf) < offset + 2:
+                    return
+                length = struct.unpack("!H", self.buf[offset:offset + 2])[0]
+                offset += 2
+            elif length == 127:
+                if len(self.buf) < offset + 8:
+                    return
+                length = struct.unpack("!Q", self.buf[offset:offset + 8])[0]
+                offset += 8
+            mask = b""
+            if masked:
+                if len(self.buf) < offset + 4:
+                    return
+                mask = self.buf[offset:offset + 4]
+                offset += 4
+            if len(self.buf) < offset + length:
+                return
+            payload = self.buf[offset:offset + length]
+            self.buf = self.buf[offset + length:]
+            if masked:
+                payload = bytes(payload[i] ^ mask[i % 4] for i in range(len(payload)))
+            if opcode == 0x1:
+                try:
+                    self.messages.append(json.loads(payload.decode("utf-8")))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+            elif opcode == 0x8:
+                self.closed = True
+            elif opcode == 0x9:
+                try:
+                    self._send_frame(0xA, payload)
+                except OSError:
+                    self.closed = True
+
+    def pump(self, timeout=0.05):
+        if self.closed:
+            return False
+        try:
+            readable, _, _ = select.select([self.sock], [], [], timeout)
+        except (OSError, ValueError):
+            self.closed = True
+            return False
+        if not readable:
+            return False
+        got = False
+        while True:
+            try:
+                readable, _, _ = select.select([self.sock], [], [], 0)
+            except (OSError, ValueError):
+                self.closed = True
+                return got
+            if not readable:
+                break
+            try:
+                chunk = self.sock.recv(65536)
+            except OSError:
+                self.closed = True
+                break
+            if not chunk:
+                self.closed = True
+                break
+            self.buf += chunk
+            got = True
+        self._parse()
+        return got
+
+    def wait_for(self, predicate, timeout=2.0):
+        end = time.time() + timeout
+        while True:
+            if predicate(self.messages):
+                return True
+            remaining = end - time.time()
+            if remaining <= 0:
+                return predicate(self.messages)
+            self.pump(min(0.05, remaining))
+
+    def wait_closed(self, timeout=2.0):
+        end = time.time() + timeout
+        while not self.closed and time.time() < end:
+            self.pump(min(0.05, max(0.0, end - time.time())))
+        return self.closed
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def traffic_events(messages):
+    result = []
+    for message in messages:
+        if message.get("type") == "traffic" and isinstance(message.get("event"), dict):
+            result.append(message["event"])
+    return result
+
+
+def event_payload_bytes(event):
+    payload = event.get("payload") or {}
+    hex_text = payload.get("hex") or ""
+    try:
+        return bytes.fromhex(hex_text)
+    except ValueError:
+        return b""
+
+
+def direction_bytes(events, direction):
+    return b"".join(
+        event_payload_bytes(event)
+        for event in events
+        if event.get("direction") == direction
+    )
+
+
+def raw_http_request(port, request_bytes, timeout=5.0):
+    conn = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    conn.settimeout(timeout)
+    conn.sendall(request_bytes)
+    chunks = []
+    while True:
+        try:
+            chunk = conn.recv(65536)
+        except socket.timeout:
+            break
+        if not chunk:
+            break
+        chunks.append(chunk)
+    conn.close()
+    return b"".join(chunks)
+
+
 status, created = call("POST", "/api/transport/listeners", {
     "transport": "tcp", "name": "smoke-tcp", "host": "127.0.0.1",
     "port": int(os.environ["TCP_LISTEN_PORT"]), "start": True,
@@ -1048,6 +1238,213 @@ if fwd_listener:
     check(after_clear.get("events") == [], f"traffic not cleared: {after_clear.get('events')}")
     status, deleted = call("DELETE", f"/api/transport/listeners/{fwd_listener}")
     check(status == 200 and deleted.get("ok") is True, f"forward listener delete failed: {deleted}")
+
+# 1a. Listener traffic WebSocket live push, backlog/after, clear and rejection.
+ws_forward_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-ws", "host": "127.0.0.1",
+    "port": ws_forward_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "start": True,
+})
+ws_listener = created.get("listener", "")
+check(status == 200 and bool(ws_listener), f"WS forward listener create failed: {created}")
+if ws_listener:
+    check(wait_listener(ws_listener), "WS forward listener did not start")
+    cookie_header = "; ".join(
+        f"{cookie.name}={cookie.value}" for cookie in jar
+    )
+    ws_path = f"/api/transport/listeners/{ws_listener}/traffic/ws"
+
+    ws = SmokeWS(ws_path + "?after=0", cookie=cookie_header, origin=base)
+    check(ws.status == 101, f"traffic WS handshake was not 101: {ws.status}")
+    check(ws.wait_for(
+        lambda messages: any(m.get("type") == "hello" for m in messages), 3.0),
+        f"traffic WS did not send hello: {ws.messages}")
+    hello = next((m for m in ws.messages if m.get("type") == "hello"), {})
+    check(hello.get("listenerId") == ws_listener and
+          hello.get("firstSeq", -1) == 0 and hello.get("nextSeq", -1) == 0,
+          f"traffic WS hello payload wrong: {hello}")
+
+    first_request = (
+        b"GET /ws-smoke HTTP/1.1\r\nHost: smoke.local\r\nConnection: close\r\n\r\n"
+    )
+    started_at = time.time()
+    first_response = raw_http_request(ws_forward_port, first_request)
+    check(b"smoke-ok-body" in first_response,
+          f"WS forwarded request failed: {first_response[:120]!r}")
+    realtime_ok = ws.wait_for(
+        lambda messages: (
+            direction_bytes(traffic_events(messages), "c2s").endswith(first_request) and
+            direction_bytes(traffic_events(messages), "s2c") == first_response
+        ),
+        2.0,
+    )
+    elapsed = time.time() - started_at
+    check(realtime_ok and elapsed <= 2.0,
+          f"traffic WS push was not realtime ({elapsed:.2f}s): {ws.messages}")
+    live_events = traffic_events(ws.messages)
+    check({event.get("direction") for event in live_events}.issuperset({"c2s", "s2c"}) and
+          len(live_events) >= 2,
+          f"traffic WS live events missing directions: {live_events}")
+    check(direction_bytes(live_events, "c2s") == first_request and
+          direction_bytes(live_events, "s2c") == first_response,
+          "traffic WS payload hex did not match the forwarded bytes")
+    for event in live_events:
+        payload = event.get("payload") or {}
+        check(isinstance(event.get("seq"), int) and event["seq"] > 0 and
+              bool(event.get("at")) and bool(event.get("sessionId")) and
+              event.get("direction") in ("c2s", "s2c") and
+              isinstance(payload.get("hex"), str) and
+              payload.get("length") == len(event_payload_bytes(event)),
+              f"traffic WS event schema wrong: {event}")
+    last_seq = max((event["seq"] for event in live_events), default=0)
+
+    ws_after = SmokeWS(ws_path + f"?after={last_seq}",
+                       cookie=cookie_header, origin=base)
+    check(ws_after.status == 101,
+          f"traffic WS after handshake was not 101: {ws_after.status}")
+    check(ws_after.wait_for(
+        lambda messages: any(m.get("type") == "hello" for m in messages), 3.0),
+        f"traffic WS after did not send hello: {ws_after.messages}")
+    ws_after.pump(0.25)
+    replayed = [event for event in traffic_events(ws_after.messages)
+                if event.get("seq", 0) <= last_seq]
+    check(not replayed, f"after cursor replayed old traffic events: {replayed}")
+
+    second_request = (
+        b"GET /ws-second HTTP/1.1\r\nHost: smoke.local\r\nConnection: close\r\n\r\n"
+    )
+    second_response = raw_http_request(ws_forward_port, second_request)
+    check(b"smoke-ok-body" in second_response,
+          f"second WS forwarded request failed: {second_response[:120]!r}")
+    check(ws_after.wait_for(
+        lambda messages: (
+            direction_bytes(traffic_events(messages), "s2c") == second_response and
+            all(event.get("seq", 0) > last_seq for event in traffic_events(messages))
+        ),
+        2.0,
+    ), f"traffic WS after cursor missed new events: {ws_after.messages}")
+
+    status, cleared = call("DELETE", f"/api/transport/listeners/{ws_listener}/traffic")
+    check(status == 200 and cleared.get("ok") is True, f"WS traffic clear failed: {cleared}")
+    check(ws.wait_for(
+        lambda messages: any(m.get("type") == "cleared" for m in messages), 2.0),
+        f"traffic WS did not receive cleared: {ws.messages}")
+    check(sum(1 for m in ws.messages if m.get("type") == "cleared") == 1,
+          f"traffic WS received duplicate cleared messages: {ws.messages}")
+    cleared_index = len(ws.messages)
+    third_request = (
+        b"GET /ws-after-clear HTTP/1.1\r\nHost: smoke.local\r\nConnection: close\r\n\r\n"
+    )
+    third_response = raw_http_request(ws_forward_port, third_request)
+    check(b"smoke-ok-body" in third_response,
+          f"post-clear WS request failed: {third_response[:120]!r}")
+    new_after_clear = lambda messages: (
+        direction_bytes(traffic_events(messages[cleared_index:]), "c2s") == third_request and
+        direction_bytes(traffic_events(messages[cleared_index:]), "s2c") == third_response
+    )
+    check(ws.wait_for(new_after_clear, 2.0),
+          f"traffic WS did not resume after clear: {ws.messages[cleared_index:]}")
+    resumed = traffic_events(ws.messages[cleared_index:])
+    check(resumed and min(event["seq"] for event in resumed) == 1 and
+          all(event.get("seq", 0) > 0 for event in resumed),
+          f"traffic WS seq did not restart at 1 after clear: {resumed}")
+
+    bad_origin = SmokeWS(ws_path + "?after=0", cookie=cookie_header,
+                         origin="http://evil.example")
+    rejected_origin = bad_origin.status != 101 or bad_origin.wait_closed(2.0)
+    check(rejected_origin, "traffic WS accepted a cross-origin upgrade")
+    bad_origin.close()
+    no_auth = SmokeWS(ws_path + "?after=0", cookie=None, origin=base)
+    rejected_auth = no_auth.status != 101 or no_auth.wait_closed(2.0)
+    check(rejected_auth, "traffic WS accepted an unauthenticated upgrade")
+    no_auth.close()
+    ws_after.close()
+
+    status, deleted = call("DELETE", f"/api/transport/listeners/{ws_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"WS forward listener delete failed: {deleted}")
+    check(ws.wait_for(
+        lambda messages: any(m.get("type") == "closed" for m in messages), 2.0),
+        f"traffic WS did not receive closed on listener delete: {ws.messages}")
+    ws.close()
+
+# 1a-2. Isolated listener live push arrives through the child IPC path.
+iso_ws_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-forward-ws-isolated", "host": "127.0.0.1",
+    "port": iso_ws_port, "forwardHost": "127.0.0.1", "forwardPort": forward_port,
+    "isolated": True, "start": True,
+})
+iso_ws_listener = created.get("listener", "")
+check(status == 200 and bool(iso_ws_listener),
+      f"isolated WS listener create failed: {created}")
+if iso_ws_listener:
+    check(wait_listener(iso_ws_listener), "isolated WS listener did not start")
+    iso_ws_path = f"/api/transport/listeners/{iso_ws_listener}/traffic/ws"
+    iso_ws = SmokeWS(iso_ws_path + "?after=0", cookie=cookie_header, origin=base)
+    check(iso_ws.status == 101, f"isolated WS handshake was not 101: {iso_ws.status}")
+    check(iso_ws.wait_for(
+        lambda messages: any(m.get("type") == "hello" for m in messages), 3.0),
+        f"isolated WS did not send hello: {iso_ws.messages}")
+    iso_request = (
+        b"GET /ws-isolated HTTP/1.1\r\nHost: smoke.local\r\nConnection: close\r\n\r\n"
+    )
+    iso_started = time.time()
+    iso_response = raw_http_request(iso_ws_port, iso_request)
+    check(b"smoke-ok-body" in iso_response,
+          f"isolated WS request failed: {iso_response[:120]!r}")
+    iso_realtime = iso_ws.wait_for(
+        lambda messages: (
+            direction_bytes(traffic_events(messages), "c2s") == iso_request and
+            direction_bytes(traffic_events(messages), "s2c") == iso_response
+        ),
+        2.0,
+    )
+    iso_elapsed = time.time() - iso_started
+    check(iso_realtime and iso_elapsed <= 2.0,
+          f"isolated traffic WS push was not realtime ({iso_elapsed:.2f}s): "
+          f"{iso_ws.messages}")
+    iso_events = traffic_events(iso_ws.messages)
+    check(len(iso_events) >= 2 and
+          {event.get("direction") for event in iso_events}.issuperset({"c2s", "s2c"}),
+          f"isolated traffic WS events missing directions: {iso_events}")
+    status, cleared = call("DELETE", f"/api/transport/listeners/{iso_ws_listener}/traffic")
+    check(status == 200 and cleared.get("ok") is True,
+          f"isolated WS traffic clear failed: {cleared}")
+    check(iso_ws.wait_for(
+        lambda messages: any(m.get("type") == "cleared" for m in messages), 2.0),
+        f"isolated traffic WS did not receive cleared: {iso_ws.messages}")
+    check(sum(1 for m in iso_ws.messages if m.get("type") == "cleared") == 1,
+          f"isolated traffic WS received duplicate cleared messages: {iso_ws.messages}")
+    iso_cleared_index = len(iso_ws.messages)
+    iso_after_request = (
+        b"GET /ws-isolated-after-clear HTTP/1.1\r\nHost: smoke.local\r\n"
+        b"Connection: close\r\n\r\n"
+    )
+    iso_after_response = raw_http_request(iso_ws_port, iso_after_request)
+    check(b"smoke-ok-body" in iso_after_response,
+          f"isolated post-clear request failed: {iso_after_response[:120]!r}")
+    check(iso_ws.wait_for(
+        lambda messages: (
+            direction_bytes(traffic_events(messages[iso_cleared_index:]), "c2s") ==
+            iso_after_request and
+            direction_bytes(traffic_events(messages[iso_cleared_index:]), "s2c") ==
+            iso_after_response
+        ),
+        2.0,
+    ), f"isolated traffic WS did not resume after clear: "
+       f"{iso_ws.messages[iso_cleared_index:]}")
+    iso_resumed = traffic_events(iso_ws.messages[iso_cleared_index:])
+    check(iso_resumed and min(event["seq"] for event in iso_resumed) == 1,
+          f"isolated traffic WS seq did not restart at 1: {iso_resumed}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{iso_ws_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"isolated WS listener delete failed: {deleted}")
+    check(iso_ws.wait_for(
+        lambda messages: any(m.get("type") == "closed" for m in messages), 2.0),
+        f"isolated traffic WS did not receive closed: {iso_ws.messages}")
+    iso_ws.close()
 
 # 1b. TLS ClientHello sniffing and upstream connection failure handling.
 tls_sink = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
