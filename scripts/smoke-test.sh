@@ -1451,35 +1451,26 @@ if patch_listener:
     status, deleted = call("DELETE", f"/api/transport/listeners/{patch_listener}")
     check(status == 200 and deleted.get("ok") is True, f"PATCH listener delete failed: {deleted}")
 
-# 6. Intercept validation and the still-unsupported mysql-tls mode.
-intercept_port = pick_port()
-status, invalid_intercept = call("POST", "/api/transport/listeners", {
-    "transport": "tcp", "name": "smoke-intercept-no-target", "host": "127.0.0.1",
-    "port": intercept_port, "intercept": "https", "start": False,
-})
-check(status == 400 and
-      "intercept requires an upstream forward target" in
-      str(invalid_intercept.get("error", "")),
-      f"intercept without upstream target should fail: {status} {invalid_intercept}")
-status, created = call("POST", "/api/transport/listeners", {
-    "transport": "tcp", "name": "smoke-intercept-mysql", "host": "127.0.0.1",
-    "port": pick_port(), "forwardHost": "127.0.0.1", "forwardPort": forward_port,
-    "intercept": "mysql-tls", "start": False,
-})
-mysql_listener = created.get("listener", "")
-check(status == 200 and bool(mysql_listener),
-      f"mysql-tls intercept listener create failed: {created}")
-if mysql_listener:
-    status, started = call(
-        "POST", f"/api/transport/listeners/{mysql_listener}/start")
-    check(status == 400 and "intercept" in str(started.get("error", "")).lower(),
-          f"mysql-tls intercept start should fail explicitly: {status} {started}")
-    _, mysql_state = call("GET", f"/api/transport/listeners/{mysql_listener}")
-    check(mysql_state.get("listener", {}).get("state") == "error",
-          f"mysql-tls intercept listener state wrong: {mysql_state.get('listener')}")
-    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_listener}")
-    check(status == 200 and deleted.get("ok") is True,
-          f"mysql-tls intercept listener delete failed: {deleted}")
+# 6. Intercept validation for the implemented modes (https and mysql-tls).
+for intercept_mode in ("https", "mysql-tls"):
+    status, invalid_intercept = call("POST", "/api/transport/listeners", {
+        "transport": "tcp", "name": f"smoke-intercept-no-target-{intercept_mode}",
+        "host": "127.0.0.1", "port": pick_port(), "intercept": intercept_mode,
+        "start": False,
+    })
+    check(status == 400 and
+          "intercept requires an upstream forward target" in
+          str(invalid_intercept.get("error", "")),
+          f"intercept without upstream target should fail ({intercept_mode}): "
+          f"{status} {invalid_intercept}")
+    status, bad_udp = call("POST", "/api/transport/listeners", {
+        "transport": "udp", "name": f"smoke-intercept-udp-{intercept_mode}",
+        "host": "127.0.0.1", "port": pick_port(), "forwardHost": "127.0.0.1",
+        "forwardPort": forward_port, "intercept": intercept_mode, "start": False,
+    })
+    check(status == 400 and "tcp" in str(bad_udp.get("error", "")).lower(),
+          f"UDP interception should be rejected ({intercept_mode}): "
+          f"{status} {bad_udp}")
 
 # ---------------------------------------------------------------------------
 # 6b. HTTPS interception (intercept="https").
@@ -2442,6 +2433,475 @@ if mysql_plain_listener:
     check(status == 200 and deleted.get("ok") is True,
           f"plain MySQL listener delete failed: {deleted}")
 mysql_plain_server.close()
+
+# ---------------------------------------------------------------------------
+# 6d. MySQL TLS interception (intercept="mysql-tls").
+# ---------------------------------------------------------------------------
+mysql_tls_upstream = MockMysqlServer(certfile=upstream_cert, keyfile=upstream_key,
+                                     tls_support=True)
+
+# 6d-1. Ephemeral certificate, full TLS MITM flow and captures/traffic.
+mysql_tls_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls", "host": "127.0.0.1",
+    "port": mysql_tls_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "start": True,
+})
+mysql_tls_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_tls_listener),
+      f"mysql-tls listener create failed: {created}")
+if mysql_tls_listener:
+    check(wait_listener(mysql_tls_listener), "mysql-tls listener did not start")
+    _, tls_snapshot = call("GET", f"/api/transport/listeners/{mysql_tls_listener}")
+    tls_listener_state = tls_snapshot.get("listener", {})
+    tls_snapshot_text = json.dumps(tls_snapshot)
+    check(tls_listener_state.get("intercept") == "mysql-tls" and
+          tls_listener_state.get("hasCertKey") is False and
+          "BEGIN CERTIFICATE" not in tls_snapshot_text and
+          "BEGIN PRIVATE KEY" not in tls_snapshot_text,
+          f"ephemeral mysql-tls snapshot wrong: {tls_listener_state}")
+    try:
+        mysql_tls_upstream.received.clear()
+        tls_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_tls_port), timeout=5),
+            use_tls=True)
+        mysql_send_query(tls_sock, "SELECT 1")
+        tls_rs = mysql_read_response(tls_sock)
+        check(tls_rs.get("kind") == "result" and tls_rs.get("rows") == [["1"]] and
+              tls_rs.get("columns") == ["1"],
+              f"mysql-tls SELECT 1 response wrong: {tls_rs}")
+        mysql_send_query(tls_sock, "SELECT a, b")
+        tls_multi = mysql_read_response(tls_sock)
+        check(tls_multi.get("kind") == "result" and
+              tls_multi.get("rows") == [["1", "2"], ["3", "4"]] and
+              tls_multi.get("columns") == ["a", "b"],
+              f"mysql-tls multi-column response wrong: {tls_multi}")
+        mysql_send_query(tls_sock, "INSERT INTO t VALUES (1), (2)")
+        tls_insert = mysql_read_response(tls_sock)
+        check(tls_insert.get("kind") == "ok" and
+              tls_insert.get("affectedRows") == 2 and
+              tls_insert.get("lastInsertId") == 7,
+              f"mysql-tls INSERT response wrong: {tls_insert}")
+        mysql_send_query(tls_sock, "SELECT bad")
+        tls_bad = mysql_read_response(tls_sock)
+        check(tls_bad.get("kind") == "err" and
+              tls_bad.get("errorCode") == 1064 and
+              tls_bad.get("message") == "syntax error",
+              f"mysql-tls ERR response wrong: {tls_bad}")
+        tls_sock.sendall(mysql_packet(0, b"\x02otherdb"))
+        tls_init = mysql_read_response(tls_sock)
+        check(tls_init.get("kind") == "ok", f"mysql-tls COM_INIT_DB failed: {tls_init}")
+        tls_sock.close()
+        upstream_sql = [body for command, body in mysql_tls_upstream.received]
+        expected_sql = ["SELECT 1", "SELECT a, b", "INSERT INTO t VALUES (1), (2)",
+                        "SELECT bad"]
+        check([sql for sql in upstream_sql if sql in expected_sql] == expected_sql,
+              f"mysql-tls upstream SQL mismatch: {mysql_tls_upstream.received}")
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures"
+                  f"?category=mysql-tls"
+        )[1].get("total", 0) >= 5),
+            "mysql-tls captures were not recorded")
+        status, tls_caps = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures"
+                  f"?category=mysql-tls&limit=50")
+        tls_items = tls_caps.get("captures", [])
+        tls_by_sql = {item.get("sql", ""): item for item in tls_items}
+        tls_select = tls_by_sql.get("SELECT 1", {})
+        tls_select_multi = tls_by_sql.get("SELECT a, b", {})
+        tls_insert_cap = tls_by_sql.get("INSERT INTO t VALUES (1), (2)", {})
+        tls_bad_cap = tls_by_sql.get("SELECT bad", {})
+        tls_init_cap = tls_by_sql.get("", {})
+        check(status == 200 and
+              tls_caps.get("categories", {}).get("mysql-tls", 0) >= 5 and
+              tls_caps.get("categories", {}).get("plain-mysql", 0) == 0,
+              f"mysql-tls categories wrong: {tls_caps.get('categories')}")
+        check(tls_select.get("category") == "mysql-tls" and
+              tls_select.get("command") == "query" and
+              tls_select.get("ok") is True and
+              tls_select.get("rowCount") == 1 and
+              tls_select.get("columnCount") == 1 and
+              tls_select.get("columns") == ["1"] and
+              tls_select.get("summary") == "SELECT 1",
+              f"mysql-tls SELECT 1 capture wrong: {tls_select}")
+        check(tls_select_multi.get("ok") is True and
+              tls_select_multi.get("rowCount") == 2 and
+              tls_select_multi.get("columnCount") == 2 and
+              tls_select_multi.get("columns") == ["a", "b"],
+              f"mysql-tls multi capture wrong: {tls_select_multi}")
+        check(tls_insert_cap.get("ok") is True and
+              tls_insert_cap.get("affectedRows") == 2 and
+              tls_insert_cap.get("lastInsertId") == 7 and
+              tls_insert_cap.get("warnings") == 1,
+              f"mysql-tls INSERT capture wrong: {tls_insert_cap}")
+        check(tls_bad_cap.get("ok") is False and
+              tls_bad_cap.get("errorCode") == 1064 and
+              tls_bad_cap.get("errorMessage") == "syntax error",
+              f"mysql-tls ERR capture wrong: {tls_bad_cap}")
+        check(tls_init_cap.get("command") == "init_db" and
+              tls_init_cap.get("database") == "otherdb" and
+              tls_init_cap.get("summary") == "USE otherdb",
+              f"mysql-tls init_db capture wrong: {tls_init_cap}")
+        if tls_select.get("id"):
+            status, tls_detail = call(
+                "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures/"
+                      f"{tls_select['id']}")
+            tls_detail_cap = tls_detail.get("capture", {})
+            check(status == 200 and tls_detail_cap.get("category") == "mysql-tls" and
+                  tls_detail_cap.get("sql") == "SELECT 1" and
+                  tls_detail_cap.get("command") == "query" and
+                  tls_detail_cap.get("ok") is True and
+                  tls_detail_cap.get("rowCount") == 1 and
+                  tls_detail_cap.get("columnCount") == 1 and
+                  tls_detail_cap.get("columns") == ["1"] and
+                  tls_detail_cap.get("requestBytes", 0) > 0 and
+                  tls_detail_cap.get("responseBytes", 0) > 0 and
+                  "durationMs" in tls_detail_cap,
+                  f"mysql-tls capture detail wrong: {tls_detail_cap}")
+            export_req = urllib.request.Request(
+                base + f"/api/transport/listeners/{mysql_tls_listener}/captures/"
+                       f"{tls_select['id']}/export?format=json")
+            with opener.open(export_req, timeout=5) as export_resp:
+                exported = json.loads(export_resp.read())
+                check(export_resp.status == 200 and
+                      exported.get("sql") == "SELECT 1" and
+                      "uvscope-capture-mysql-tls-" in
+                      export_resp.headers.get("Content-Disposition", ""),
+                      f"mysql-tls JSON export wrong: {exported}")
+        status, tls_search = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/captures"
+                  f"?category=mysql-tls&q=syntax")
+        check(status == 200 and tls_search.get("total", 0) >= 1 and
+              tls_search["captures"][0].get("sql") == "SELECT bad",
+              f"mysql-tls capture search failed: {tls_search}")
+        status, tls_traffic = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/traffic?after=0")
+        tls_events = tls_traffic.get("events", [])
+        tls_c2s = traffic_bytes(tls_events, "c2s")
+        tls_s2c = traffic_bytes(tls_events, "s2c")
+        check(status == 200 and b"SELECT 1" in tls_c2s and
+              b"INSERT INTO t VALUES (1), (2)" in tls_c2s and
+              b"syntax error" in tls_s2c and b"8.0.36-mock" in tls_s2c,
+              f"mysql-tls traffic is not decrypted plaintext: "
+              f"c2s={tls_c2s[:120]!r} s2c={tls_s2c[:120]!r}")
+        check(b"\x16\x03\x01" not in tls_c2s and b"\x16\x03\x01" not in tls_s2c,
+              "mysql-tls traffic leaked TLS ciphertext")
+        _, tls_events_payload = call(
+            "GET", f"/api/transport/listeners/{mysql_tls_listener}/events?after=0&limit=200")
+        tls_ready_event = next(
+            (item for item in tls_events_payload.get("events", [])
+             if item.get("type") == "tls-ready"), {})
+        check(bool(tls_ready_event) and
+              str(tls_ready_event.get("version", "")).startswith("TLSv1") and
+              "alpn" in tls_ready_event and "sni" in tls_ready_event and
+              bool(tls_ready_event.get("sessionId")),
+              f"mysql-tls tls-ready event wrong: {tls_ready_event}")
+    except Exception as error:
+        check(False, f"mysql-tls listener test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_tls_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls listener delete failed: {deleted}")
+
+# 6d-2. Non-SSLRequest client falls back to plaintext MySQL (plain-mysql).
+mysql_fallback_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-fallback", "host": "127.0.0.1",
+    "port": mysql_fallback_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "start": True,
+})
+mysql_fallback_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_fallback_listener),
+      f"mysql-tls fallback listener create failed: {created}")
+if mysql_fallback_listener:
+    check(wait_listener(mysql_fallback_listener),
+          "mysql-tls fallback listener did not start")
+    try:
+        plain_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_fallback_port), timeout=5),
+            use_tls=False)
+        mysql_send_query(plain_sock, "SELECT 1")
+        plain_rs = mysql_read_response(plain_sock)
+        check(plain_rs.get("kind") == "result" and plain_rs.get("rows") == [["1"]],
+              f"mysql-tls plaintext fallback response wrong: {plain_rs}")
+        plain_sock.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_fallback_listener}/captures"
+                  f"?category=plain-mysql"
+        )[1].get("total", 0) >= 1),
+            "mysql-tls plaintext fallback capture missing")
+        _, fallback_caps = call(
+            "GET", f"/api/transport/listeners/{mysql_fallback_listener}/captures")
+        check(fallback_caps.get("categories", {}).get("plain-mysql", 0) >= 1 and
+              fallback_caps.get("categories", {}).get("mysql-tls", 0) == 0,
+              f"mysql-tls fallback categories wrong: "
+              f"{fallback_caps.get('categories')}")
+    except Exception as error:
+        check(False, f"mysql-tls fallback test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_fallback_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls fallback listener delete failed: {deleted}")
+
+# 6d-3. Custom certPem/keyPem verified by the client, plus certId + isolated.
+mysql_custom_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-custom", "host": "127.0.0.1",
+    "port": mysql_custom_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "certPem": https_cert_pem,
+    "keyPem": https_key_pem, "start": True,
+})
+mysql_custom_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_custom_listener),
+      f"custom certificate mysql-tls listener create failed: {created}")
+if mysql_custom_listener:
+    check(wait_listener(mysql_custom_listener),
+          "custom certificate mysql-tls listener did not start")
+    _, custom_mysql_snapshot = call(
+        "GET", f"/api/transport/listeners/{mysql_custom_listener}")
+    custom_mysql_text = json.dumps(custom_mysql_snapshot)
+    check(custom_mysql_snapshot.get("listener", {}).get("hasCertKey") is True and
+          "BEGIN CERTIFICATE" not in custom_mysql_text and
+          "BEGIN PRIVATE KEY" not in custom_mysql_text and
+          "certPem" not in custom_mysql_text and "keyPem" not in custom_mysql_text,
+          f"custom mysql-tls snapshot leaked cert state: "
+          f"{custom_mysql_snapshot.get('listener')}")
+    try:
+        verify_mysql_ctx = ssl.create_default_context(cafile=listener_cert)
+        custom_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_custom_port), timeout=5),
+            use_tls=True, ssl_context=verify_mysql_ctx,
+            server_hostname="localhost")
+        mysql_send_query(custom_sock, "SELECT 1")
+        custom_rs = mysql_read_response(custom_sock)
+        check(custom_rs.get("kind") == "result" and custom_rs.get("rows") == [["1"]],
+              f"verified mysql-tls client response wrong: {custom_rs}")
+        custom_sock.close()
+        check(wait_until(lambda: call(
+            "GET", f"/api/transport/listeners/{mysql_custom_listener}/captures"
+                  f"?category=mysql-tls"
+        )[1].get("total", 0) >= 1),
+            "custom certificate mysql-tls capture missing")
+    except Exception as error:
+        check(False, f"custom certificate mysql-tls test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_custom_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"custom mysql-tls listener delete failed: {deleted}")
+
+status, imported = call("POST", "/api/tls/certificates/import", {
+    "name": "smoke-mysql-import", "certPem": https_cert_pem,
+    "keyPem": https_key_pem,
+})
+mysql_imported_cert_id = imported.get("certificate", {}).get("id", "")
+check(status == 200 and bool(mysql_imported_cert_id),
+      f"mysql certificate import failed: {status} {imported}")
+if mysql_imported_cert_id:
+    iso_mysql_port = pick_port()
+    status, created = call("POST", "/api/transport/listeners", {
+        "transport": "tcp", "name": "smoke-mysql-tls-isolated",
+        "host": "127.0.0.1", "port": iso_mysql_port,
+        "forwardHost": "127.0.0.1", "forwardPort": mysql_tls_upstream.port,
+        "sniff": True, "intercept": "mysql-tls",
+        "certId": mysql_imported_cert_id, "isolated": True, "start": True,
+    })
+    iso_mysql_listener = created.get("listener", "")
+    check(status == 200 and bool(iso_mysql_listener),
+          f"isolated mysql-tls listener create failed: {created}")
+    if iso_mysql_listener:
+        check(wait_listener(iso_mysql_listener),
+              "isolated mysql-tls listener did not start")
+        _, iso_mysql_snapshot = call(
+            "GET", f"/api/transport/listeners/{iso_mysql_listener}")
+        iso_mysql_state = iso_mysql_snapshot.get("listener", {})
+        iso_mysql_pid = iso_mysql_state.get("pid", 0)
+        check(iso_mysql_state.get("state") == "listening" and
+              iso_mysql_pid > 0 and iso_mysql_state.get("isolated") is True and
+              iso_mysql_state.get("hasCertKey") is True,
+              f"isolated mysql-tls snapshot wrong: {iso_mysql_state}")
+        try:
+            iso_verify_ctx = ssl.create_default_context(cafile=listener_cert)
+            iso_mysql_sock = mysql_login(
+                socket.create_connection(("127.0.0.1", iso_mysql_port), timeout=5),
+                use_tls=True, ssl_context=iso_verify_ctx,
+                server_hostname="localhost")
+            mysql_send_query(iso_mysql_sock, "SELECT 1")
+            iso_mysql_rs = mysql_read_response(iso_mysql_sock)
+            check(iso_mysql_rs.get("kind") == "result" and
+                  iso_mysql_rs.get("rows") == [["1"]],
+                  f"isolated mysql-tls query failed: {iso_mysql_rs}")
+            iso_mysql_sock.close()
+            check(wait_until(lambda: call(
+                "GET", f"/api/transport/listeners/{iso_mysql_listener}/captures"
+                      f"?category=mysql-tls"
+            )[1].get("total", 0) >= 1),
+                "isolated mysql-tls capture was not visible via IPC")
+            status, iso_mysql_caps = call(
+                "GET", f"/api/transport/listeners/{iso_mysql_listener}/captures"
+                      f"?category=mysql-tls")
+            iso_mysql_cap = (iso_mysql_caps.get("captures") or [{}])[0]
+            check(status == 200 and iso_mysql_cap.get("category") == "mysql-tls" and
+                  iso_mysql_cap.get("sql") == "SELECT 1" and
+                  iso_mysql_cap.get("ok") is True and
+                  iso_mysql_cap.get("rowCount") == 1,
+                  f"isolated mysql-tls capture fields wrong: {iso_mysql_caps}")
+            status, iso_mysql_traffic = call(
+                "GET", f"/api/transport/listeners/{iso_mysql_listener}/traffic?after=0")
+            iso_mysql_c2s = traffic_bytes(iso_mysql_traffic.get("events", []), "c2s")
+            check(status == 200 and b"SELECT 1" in iso_mysql_c2s,
+                  f"isolated mysql-tls traffic is not plaintext over IPC: "
+                  f"{iso_mysql_c2s[:80]!r}")
+        except Exception as error:
+            check(False, f"isolated mysql-tls test raised: {error!r}")
+        status, deleted = call(
+            "DELETE", f"/api/transport/listeners/{iso_mysql_listener}")
+        check(status == 200 and deleted.get("ok") is True,
+              f"isolated mysql-tls listener delete failed: {deleted}")
+        if os.name == "posix" and iso_mysql_pid:
+            reaped = False
+            for _ in range(80):
+                try:
+                    os.kill(iso_mysql_pid, 0)
+                except ProcessLookupError:
+                    reaped = True
+                    break
+                except PermissionError:
+                    pass
+                time.sleep(0.1)
+            check(reaped, f"isolated mysql-tls child was not reaped: {iso_mysql_pid}")
+    status, deleted_cert = call(
+        "DELETE", f"/api/tls/certificates/{mysql_imported_cert_id}")
+    check(status == 200 and deleted_cert.get("ok") is True,
+          f"mysql imported certificate delete failed: {status} {deleted_cert}")
+
+# 6d-4. Error paths: mismatched cert/key, garbage clients, upstream TLS failure.
+mysql_bad_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-mismatch", "host": "127.0.0.1",
+    "port": mysql_bad_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "intercept": "mysql-tls",
+    "certPem": https_cert_pem,
+    "keyPem": open(upstream_key, "r", encoding="utf-8").read(),
+    "start": False,
+})
+mysql_mismatch_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_mismatch_listener),
+      f"mismatch mysql-tls listener create failed: {created}")
+if mysql_mismatch_listener:
+    status, started = call(
+        "POST", f"/api/transport/listeners/{mysql_mismatch_listener}/start")
+    error_text = str(started.get("error", "")).lower()
+    check(status == 400 and "certificate" in error_text and "key" in error_text,
+          f"mismatch mysql-tls start should fail clearly: {status} {started}")
+    _, mismatch_state = call(
+        "GET", f"/api/transport/listeners/{mysql_mismatch_listener}")
+    check(mismatch_state.get("listener", {}).get("state") == "error" and
+          "certificate" in str(
+              mismatch_state.get("listener", {}).get("error", "")).lower(),
+          f"mismatch mysql-tls state wrong: {mismatch_state.get('listener')}")
+    status, deleted = call(
+        "DELETE", f"/api/transport/listeners/{mysql_mismatch_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mismatch mysql-tls listener delete failed: {deleted}")
+
+mysql_garbage_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-garbage", "host": "127.0.0.1",
+    "port": mysql_garbage_port, "forwardHost": "127.0.0.1",
+    "forwardPort": mysql_tls_upstream.port, "sniff": True,
+    "intercept": "mysql-tls", "start": True,
+})
+mysql_garbage_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_garbage_listener),
+      f"mysql-tls garbage listener create failed: {created}")
+if mysql_garbage_listener:
+    check(wait_listener(mysql_garbage_listener),
+          "mysql-tls garbage listener did not start")
+    try:
+        bad1 = socket.create_connection(("127.0.0.1", mysql_garbage_port), timeout=5)
+        try:
+            mysql_read_packet(bad1)
+        except (EOFError, OSError):
+            pass
+        bad1.sendall(b"\xff\xff\xff\x00garbage")
+        time.sleep(0.2)
+        bad1.close()
+        bad2 = socket.create_connection(("127.0.0.1", mysql_garbage_port), timeout=5)
+        bad2.sendall(b"\x16\x03\x01\x00\x05hello")
+        time.sleep(0.2)
+        bad2.close()
+        # Direct TLS without SSLRequest is rejected explicitly.
+        check(wait_until(lambda: any(
+            "tls before" in str(item.get("error", "")).lower() or
+            "invalid mysql" in str(item.get("error", "")).lower()
+            for item in call(
+                "GET", f"/api/transport/listeners/{mysql_garbage_listener}/sessions"
+            )[1].get("sessions", []))),
+            "garbage mysql clients did not record a session error")
+        _, garbage_state = call(
+            "GET", f"/api/transport/listeners/{mysql_garbage_listener}")
+        check(garbage_state.get("listener", {}).get("state") == "listening",
+              f"mysql-tls listener left listening after garbage: "
+              f"{garbage_state.get('listener')}")
+        good_sock = mysql_login(
+            socket.create_connection(("127.0.0.1", mysql_garbage_port), timeout=5),
+            use_tls=True)
+        mysql_send_query(good_sock, "SELECT 1")
+        good_rs = mysql_read_response(good_sock)
+        check(good_rs.get("kind") == "result" and good_rs.get("rows") == [["1"]],
+              f"mysql-tls listener did not recover after garbage: {good_rs}")
+        good_sock.close()
+    except Exception as error:
+        check(False, f"mysql-tls garbage client test raised: {error!r}")
+    status, deleted = call("DELETE", f"/api/transport/listeners/{mysql_garbage_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls garbage listener delete failed: {deleted}")
+
+mysql_no_tls_upstream = MockMysqlServer(tls_support=False)
+mysql_tls_fail_port = pick_port()
+status, created = call("POST", "/api/transport/listeners", {
+    "transport": "tcp", "name": "smoke-mysql-tls-upstream-fail",
+    "host": "127.0.0.1", "port": mysql_tls_fail_port,
+    "forwardHost": "127.0.0.1", "forwardPort": mysql_no_tls_upstream.port,
+    "intercept": "mysql-tls", "sniff": True, "start": True,
+})
+mysql_tls_fail_listener = created.get("listener", "")
+check(status == 200 and bool(mysql_tls_fail_listener),
+      f"mysql-tls upstream failure listener create failed: {created}")
+if mysql_tls_fail_listener:
+    check(wait_listener(mysql_tls_fail_listener),
+          "mysql-tls upstream failure listener did not start")
+    try:
+        fail_sock = socket.create_connection(
+            ("127.0.0.1", mysql_tls_fail_port), timeout=5)
+        try:
+            mysql_login(fail_sock, use_tls=True)
+        except (OSError, EOFError, ssl.SSLError, RuntimeError):
+            pass
+        try:
+            fail_sock.close()
+        except OSError:
+            pass
+    except OSError:
+        pass
+    check(wait_until(lambda: any(
+        item.get("state") == "error" and
+        "tls" in str(item.get("error", "")).lower()
+        for item in call(
+            "GET", f"/api/transport/listeners/{mysql_tls_fail_listener}/sessions"
+        )[1].get("sessions", []))),
+        "upstream TLS failure did not record a mysql tls error")
+    _, mysql_fail_state = call(
+        "GET", f"/api/transport/listeners/{mysql_tls_fail_listener}")
+    check(mysql_fail_state.get("listener", {}).get("state") == "listening",
+          f"mysql-tls listener left listening after upstream TLS failure: "
+          f"{mysql_fail_state.get('listener')}")
+    status, deleted = call(
+        "DELETE", f"/api/transport/listeners/{mysql_tls_fail_listener}")
+    check(status == 200 and deleted.get("ok") is True,
+          f"mysql-tls upstream failure listener delete failed: {deleted}")
+mysql_no_tls_upstream.close()
+mysql_tls_upstream.close()
 
 forward_server.shutdown()
 forward_server.server_close()
