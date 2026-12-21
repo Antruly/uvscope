@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -16,7 +17,8 @@ namespace uvscope {
 // stalled target can never block the control plane.
 class TransportManager {
  public:
-  explicit TransportManager(std::string executable_path = "");
+  explicit TransportManager(std::string executable_path = "",
+                            std::filesystem::path certs_dir = {});
   ~TransportManager();
 
   TransportManager(const TransportManager&) = delete;

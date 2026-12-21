@@ -184,8 +184,10 @@ CaptureDraft build_http_capture_draft(const Http1Message& request,
                                       const std::string& fallback_host,
                                       std::int64_t started_ms,
                                       std::int64_t duration_ms,
-                                      const std::string& started_at) {
+                                      const std::string& started_at,
+                                      const std::string& scheme) {
   (void)started_ms;
+  const bool https = scheme == "https";
   std::string host = trim(header_value(request.headers, "host"));
   if (host.empty()) host = fallback_host;
   const std::string target = request.target;
@@ -203,16 +205,16 @@ CaptureDraft build_http_capture_draft(const Http1Message& request,
                                            : authority_end - scheme_end);
     }
   } else {
-    url = "http://" + host + target;
+    url = (https ? "https://" : "http://") + host + target;
     path = target;
   }
   const std::string content_type = trim(header_value(response.headers, "content-type"));
   CaptureDraft draft;
   draft.session_id = session_id;
-  draft.category = "plain-http";
+  draft.category = https ? "https" : "plain-http";
   draft.summary = request.method + " " + url;
   draft.fields = {{"method", request.method},
-                  {"scheme", "http"},
+                  {"scheme", https ? "https" : "http"},
                   {"host", host},
                   {"url", url},
                   {"path", path},

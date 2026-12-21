@@ -35,6 +35,7 @@
 #include "http_probe.h"
 #include "ipc.h"
 #include "listener_child.h"
+#include "mitm_certs.h"
 #include "net_probe.h"
 #include "protocol_sniff.h"
 #include "proxy_child.h"
@@ -743,7 +744,7 @@ bool Application::initialize() {
   proxies_.reset(new ProxyManager(store_, options_.self_path));
   supervisor_.reset(new Supervisor(
       [this](std::function<void()> fn) { app_.post(std::move(fn)); }));
-  transport_.reset(new TransportManager(options_.self_path));
+  transport_.reset(new TransportManager(options_.self_path, options_.data_dir / "certs"));
   if (!transport_->available()) {
     std::fprintf(stderr, "uvscope: transport sessions unavailable: %s\n",
                  transport_->start_error().c_str());
@@ -5631,6 +5632,21 @@ int Application::self_check() {
     cfg_error.clear();
     check(!validate_listener_config(bad, &cfg_error),
           "listener config rejects certId combined with custom PEM");
+    bad = cfg;
+    bad.cert_id.clear();
+    bad.intercept = "https";
+    bad.forward_host.clear();
+    bad.forward_port = 0;
+    cfg_error.clear();
+    check(!validate_listener_config(bad, &cfg_error) &&
+              cfg_error == "intercept requires an upstream forward target",
+          "listener config requires an upstream target for interception");
+    bad = cfg;
+    bad.cert_id.clear();
+    bad.intercept = "https";
+    cfg_error.clear();
+    check(validate_listener_config(bad, &cfg_error),
+          "listener config accepts https interception with an upstream target");
   }
 
   // Capture store invariants: FIFO byte-limit eviction and single-entry
@@ -5872,6 +5888,15 @@ int Application::self_check() {
                 second_draft.summary == "POST http://example.com:8080/data" &&
                 second_draft.request_body == "hello",
             "HTTP capture draft keeps the request Host header including its port");
+      const auto https_draft = build_http_capture_draft(
+          exchanges[0].request, exchanges[0].response, "sess-1", "127.0.0.1",
+          exchanges[0].started_ms, exchanges[0].duration_ms, exchanges[0].started_at,
+          "https");
+      check(https_draft.category == "https" &&
+                https_draft.summary == "GET https://example.com/ok" &&
+                https_draft.fields.value("scheme", std::string()) == "https" &&
+                https_draft.fields.value("url", std::string()) == "https://example.com/ok",
+            "HTTPS capture draft uses the https category, scheme and URL");
       CaptureStore exportable;
       check(exportable.add_http(first_draft), "HTTP draft inserts into the capture store");
       const auto listed = exportable.list("plain-http", "example.com", 10, 0);
@@ -5912,6 +5937,76 @@ int Application::self_check() {
   const auto temp = std::filesystem::temp_directory_path() / ("uvscope-selfcheck-" + random_hex(6));
   std::string error;
   check(ensure_directory(temp, &error), "temporary data directory created");
+
+  // Ephemeral MITM certificate generation and certificate pair resolution.
+  {
+    std::string cert_pem;
+    std::string key_pem;
+    std::string cert_error;
+    check(generate_ephemeral_certificate(&cert_pem, &key_pem, &cert_error),
+          "ephemeral MITM certificate generated");
+    const auto info = inspect_certificate(cert_pem, &cert_error);
+    bool has_localhost = false;
+    bool has_loopback_v4 = false;
+    bool has_loopback_v6 = false;
+    if (info.is_object() && info.contains("san") && info["san"].is_array()) {
+      for (const auto& entry : info["san"]) {
+        const std::string type = entry.value("type", std::string());
+        const std::string value = entry.value("value", std::string());
+        if (type == "DNS" && value == "localhost") has_localhost = true;
+        if (type == "IP" && value == "127.0.0.1") has_loopback_v4 = true;
+        if (type == "IP" && value == "::1") has_loopback_v6 = true;
+      }
+    }
+    check(info.is_object() && has_localhost && has_loopback_v4 && has_loopback_v6,
+          "ephemeral certificate carries CN=localhost SAN entries");
+    const std::string signature =
+        info.is_object() ? info.value("signatureAlgorithm", std::string()) : std::string();
+    check(signature.find("sha256") != std::string::npos,
+          "ephemeral certificate uses SHA-256 signatures");
+    check(validate_certificate_pair(cert_pem, key_pem, &cert_error),
+          "ephemeral certificate matches its private key");
+
+    std::string other_cert;
+    std::string other_key;
+    check(generate_ephemeral_certificate(&other_cert, &other_key, &cert_error),
+          "second ephemeral certificate generated");
+    cert_error.clear();
+    const bool mismatched = validate_certificate_pair(cert_pem, other_key, &cert_error);
+    check(!mismatched && cert_error.find("certificate") != std::string::npos &&
+              cert_error.find("key") != std::string::npos,
+          "mismatched certificate and private key are rejected");
+    cert_error.clear();
+    check(!validate_certificate_pair("not a certificate", key_pem, &cert_error) &&
+              !cert_error.empty(),
+          "corrupted certificate PEM is rejected");
+
+    const auto cert_root = temp / "mitm-certs";
+    std::error_code ec;
+    std::filesystem::create_directories(cert_root, ec);
+    ResolvedCertificate resolved;
+    cert_error.clear();
+    check(!resolve_certificate("missing", "", "", cert_root, &resolved, &cert_error) &&
+              cert_error.find("certificate not found") != std::string::npos,
+          "managed certId resolution reports a missing certificate");
+    const std::string cert_id = "deadbeefdeadbeefdeadbeef";
+    std::filesystem::create_directories(cert_root / cert_id, ec);
+    check(write_file(cert_root / cert_id / "cert.pem", cert_pem) &&
+              write_file(cert_root / cert_id / "key.pem", key_pem),
+          "managed test certificate files written");
+    cert_error.clear();
+    check(resolve_certificate(cert_id, "", "", cert_root, &resolved, &cert_error) &&
+              !resolved.ephemeral && resolved.cert_pem == cert_pem &&
+              resolved.key_pem == key_pem,
+          "managed certId resolves cert.pem and key.pem");
+    cert_error.clear();
+    check(resolve_certificate("", "", "", cert_root, &resolved, &cert_error) &&
+              resolved.ephemeral && !resolved.cert_pem.empty(),
+          "empty listener certificate configuration resolves to an ephemeral pair");
+    cert_error.clear();
+    check(!resolve_certificate("", cert_pem, "", cert_root, &resolved, &cert_error),
+          "resolve rejects a certificate without its private key");
+  }
 
   // Secret store: round-trip plus the two failure directions that matter.
   {

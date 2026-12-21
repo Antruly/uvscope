@@ -2,6 +2,7 @@
 
 #include "listener_child.h"
 #include "capture_store.h"
+#include "mitm_certs.h"
 #include "protocol_sniff.h"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -19,6 +21,9 @@
 #include <utility>
 #include <vector>
 
+#include <openssl/bio.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <uv.h>
 #include <handle/uvcpp_async.h>
 #include <handle/uvcpp_loop.h>
@@ -39,6 +44,7 @@ constexpr std::size_t kMaxEventPayload = 64 * 1024;
 constexpr std::size_t kMaxEventBytes = 512 * 1024;
 constexpr std::size_t kMaxEventCount = 2000;
 constexpr std::int64_t kForwardConnectTimeoutMs = 5000;
+constexpr std::int64_t kTlsHandshakeTimeoutMs = 10000;
 constexpr std::int64_t kUdpForwardIdleMs = 60000;
 constexpr std::size_t kUdpForwardMaxPending = 64 * 1024;
 constexpr std::size_t kMaxSniffPendingBytes = 64 * 1024;
@@ -155,18 +161,32 @@ struct TransportManager::Impl {
   struct ForwardWriteQueue {
     std::deque<std::string> items;
     std::string current;
+    std::size_t current_offset = 0;
     std::size_t pending_bytes = 0;
     bool writing = false;
     std::size_t count() const { return items.size() + (writing ? 1 : 0); }
   };
 
+  struct TlsEndpoint {
+    SSL* ssl = nullptr;
+    BIO* rbio = nullptr;
+    BIO* wbio = nullptr;
+    bool handshake_done = false;
+    bool socket_writing = false;
+    bool tls_closed = false;
+    std::string write_buf;
+  };
+
   struct ForwardSession {
+    enum class TlsPhase { None, ClientHandshake, UpstreamConnect, UpstreamHandshake, Ready };
+
     std::string listener_id;
     std::string session_id;
     std::string forward_host;
     int forward_port = 0;
     std::string fallback_host;
     bool sniff = false;
+    bool intercept_https = false;
     uvcpp::uvcpp_tcp_client* client = nullptr;  // accepted; owned by the server
     uv_tcp_t* upstream_handle = nullptr;        // raw libuv handle on this loop
     ForwardUpstreamCtx* upstream_ctx = nullptr;
@@ -188,6 +208,15 @@ struct TransportManager::Impl {
     bool req_failed = false;
     bool resp_failed = false;
     Http1ExchangeTracker tracker;
+    // HTTPS interception state (loop thread only).
+    SSL_CTX* server_ctx = nullptr;
+    SSL_CTX* upstream_ctx_ssl = nullptr;
+    TlsEndpoint client_tls;    // server role, faces the accepted client
+    TlsEndpoint upstream_tls;  // client role, faces the upstream target
+    TlsPhase phase = TlsPhase::None;
+    TlsClientHelloParser client_hello;
+    bool client_hello_done = false;
+    std::string client_sni;
   };
 
   struct ForwardUpstreamCtx {
@@ -269,6 +298,14 @@ struct TransportManager::Impl {
     TrafficLog traffic;
     std::uint64_t received_bytes = 0;
     std::uint64_t sent_bytes = 0;
+    // Resolved certificate material for the active interception listener.
+    // Never serialized into snapshots or events.
+    std::string runtime_cert_pem;
+    std::string runtime_key_pem;
+    bool runtime_ephemeral = false;
+    // Loop-thread only TLS contexts owned by a running listener.
+    SSL_CTX* tls_server_ctx = nullptr;
+    SSL_CTX* tls_client_ctx = nullptr;
   };
 
   struct UdpContext {
@@ -303,12 +340,14 @@ struct TransportManager::Impl {
   std::map<std::string, std::shared_ptr<Session>> sessions;
 
   std::map<std::string, std::shared_ptr<Listener>> listeners;
+  std::filesystem::path certs_dir;
 
   // Loop-thread only.
   std::map<std::string, std::unique_ptr<Active>> active;
   std::vector<uvcpp::uvcpp_tcp_client*> retired;
   std::vector<uvcpp::uvcpp_tcp_server*> retired_servers;
   std::map<std::string, std::shared_ptr<ForwardSession>> forward_sessions;
+  std::vector<SSL*> retired_ssl;
 
   uv_loop_t* loop_uv() const {
     return loop == nullptr ? nullptr : reinterpret_cast<uv_loop_t*>(loop->get_handle());
@@ -805,6 +844,8 @@ struct TransportManager::Impl {
   void start_listener_loop(const std::string& id) {
     std::shared_ptr<Listener> listener;
     ListenerConfig config;
+    std::string runtime_cert;
+    std::string runtime_key;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       listener = listener_locked(id);
@@ -812,9 +853,31 @@ struct TransportManager::Impl {
       listener->state = "starting";
       listener->error.clear();
       config = listener->config;
+      runtime_cert = listener->runtime_cert_pem;
+      runtime_key = listener->runtime_key_pem;
     }
 
     if (config.transport == "tcp") {
+      SSL_CTX* server_ctx = nullptr;
+      SSL_CTX* client_ctx = nullptr;
+      if (config.intercept == "https") {
+        if (runtime_cert.empty() || runtime_key.empty()) {
+          mark_listener_error(id, "certificate material is unavailable; restart the listener");
+          return;
+        }
+        std::string ctx_error;
+        server_ctx = create_tls_server_context(runtime_cert, runtime_key, &ctx_error);
+        if (server_ctx == nullptr) {
+          mark_listener_error(id, "tls server context failed: " + ctx_error);
+          return;
+        }
+        client_ctx = create_tls_client_context(&ctx_error);
+        if (client_ctx == nullptr) {
+          SSL_CTX_free(server_ctx);
+          mark_listener_error(id, "tls client context failed: " + ctx_error);
+          return;
+        }
+      }
       auto* server = new uvcpp::uvcpp_tcp_server(loop);
       server->set_tcp_nodelay(true);
       int rc = server->bind(config.host.c_str(), config.port);
@@ -824,6 +887,8 @@ struct TransportManager::Impl {
         });
       }
       if (rc != 0) {
+        if (server_ctx != nullptr) SSL_CTX_free(server_ctx);
+        if (client_ctx != nullptr) SSL_CTX_free(client_ctx);
         delete server;
         mark_listener_error(id, "bind/listen failed: " + uv_error_string(rc));
         return;
@@ -832,10 +897,14 @@ struct TransportManager::Impl {
         std::lock_guard<std::mutex> lock(state_mutex);
         auto current = listener_locked(id);
         if (!current) {
+          if (server_ctx != nullptr) SSL_CTX_free(server_ctx);
+          if (client_ctx != nullptr) SSL_CTX_free(client_ctx);
           retired_servers.push_back(server);
           return;
         }
         current->tcp = server;
+        current->tls_server_ctx = server_ctx;
+        current->tls_client_ctx = client_ctx;
       }
       mark_listener_listening(id);
       return;
@@ -928,6 +997,15 @@ struct TransportManager::Impl {
       retired_servers.push_back(server);
     }
 
+    if (listener->tls_server_ctx != nullptr) {
+      SSL_CTX_free(listener->tls_server_ctx);
+      listener->tls_server_ctx = nullptr;
+    }
+    if (listener->tls_client_ctx != nullptr) {
+      SSL_CTX_free(listener->tls_client_ctx);
+      listener->tls_client_ctx = nullptr;
+    }
+
     close_listener_udp_forwards(*listener);
     if (listener->udp != nullptr) {
       uv_udp_t* udp = listener->udp;
@@ -943,6 +1021,9 @@ struct TransportManager::Impl {
       std::lock_guard<std::mutex> lock(state_mutex);
       listener->state = "stopped";
       listener->stopped_at = now_iso8601();
+      listener->runtime_cert_pem.clear();
+      listener->runtime_key_pem.clear();
+      listener->runtime_ephemeral = false;
       listener_event_locked(*listener, {{"type", "stopped"}});
     }
   }
@@ -955,6 +1036,9 @@ struct TransportManager::Impl {
     session->client = client;
     bool forwarding = false;
     bool sniff = false;
+    bool intercept_https = false;
+    SSL_CTX* server_ctx = nullptr;
+    SSL_CTX* upstream_tls_ctx = nullptr;
     std::string forward_host;
     int forward_port = 0;
     std::string fallback_host;
@@ -967,6 +1051,9 @@ struct TransportManager::Impl {
       }
       forwarding = !listener->config.forward_host.empty();
       sniff = listener->config.sniff;
+      intercept_https = listener->config.intercept == "https";
+      server_ctx = listener->tls_server_ctx;
+      upstream_tls_ctx = listener->tls_client_ctx;
       forward_host = listener->config.forward_host;
       forward_port = listener->config.forward_port;
       fallback_host = listener->config.host;
@@ -1013,7 +1100,8 @@ struct TransportManager::Impl {
     }
     if (forwarding) {
       start_forward(listener_id, session_id, client, forward_host, forward_port,
-                    fallback_host, sniff);
+                    fallback_host, sniff, intercept_https, server_ctx,
+                    upstream_tls_ctx);
     }
   }
 
@@ -1349,10 +1437,11 @@ struct TransportManager::Impl {
     std::lock_guard<std::mutex> lock(state_mutex);
     auto listener = listener_locked(fs->listener_id);
     if (!listener) return;
+    const std::string scheme = fs->intercept_https ? "https" : "http";
     for (auto& exchange : exchanges) {
       CaptureDraft draft = build_http_capture_draft(
           exchange.request, exchange.response, fs->session_id, fs->fallback_host,
-          exchange.started_ms, exchange.duration_ms, exchange.started_at);
+          exchange.started_ms, exchange.duration_ms, exchange.started_at, scheme);
       listener->captures.add_http(draft);
     }
   }
@@ -1386,6 +1475,38 @@ struct TransportManager::Impl {
                             {"sni", result.sni},
                             {"alpn", alpn},
                             {"version", result.version}};
+    std::lock_guard<std::mutex> lock(state_mutex);
+    auto listener = listener_locked(fs->listener_id);
+    if (!listener) return;
+    listener_event_locked(*listener, event);
+    auto it = listener->sessions.find(fs->session_id);
+    if (it != listener->sessions.end()) {
+      accepted_event_locked(*it->second, std::move(event));
+    }
+  }
+
+  void emit_tls_ready(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || fs->client_tls.ssl == nullptr) return;
+    SSL* ssl = fs->client_tls.ssl;
+    const char* version_text = SSL_get_version(ssl);
+    const std::string version =
+        version_text != nullptr ? std::string(version_text) : std::string();
+    std::string alpn;
+    const unsigned char* alpn_data = nullptr;
+    unsigned int alpn_len = 0;
+    SSL_get0_alpn_selected(ssl, &alpn_data, &alpn_len);
+    if (alpn_data != nullptr && alpn_len > 0) {
+      alpn.assign(reinterpret_cast<const char*>(alpn_data), alpn_len);
+    }
+    std::string sni;
+    const char* ssl_sni = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (ssl_sni != nullptr) sni = ssl_sni;
+    if (sni.empty()) sni = fs->client_sni;
+    nlohmann::json event = {{"type", "tls-ready"},
+                            {"sessionId", fs->session_id},
+                            {"version", version},
+                            {"alpn", alpn},
+                            {"sni", sni}};
     std::lock_guard<std::mutex> lock(state_mutex);
     auto listener = listener_locked(fs->listener_id);
     if (!listener) return;
@@ -1488,9 +1609,69 @@ struct TransportManager::Impl {
     }
   }
 
+  // Decrypted HTTPS plaintext is already application data: only HTTP/1.x is
+  // parsed (never classify it as a TLS stream again).
+  void sniff_https_c2s(const std::shared_ptr<ForwardSession>& fs,
+                       const std::string& bytes) {
+    if (!fs || !fs->sniff) return;
+    if (fs->protocol == ForwardProtocol::Http) {
+      if (fs->req_failed || !fs->req_parser) return;
+      fs->req_parser->feed(bytes.data(), bytes.size());
+      process_http_messages(fs, true, *fs->req_parser);
+      return;
+    }
+    if (fs->protocol == ForwardProtocol::Other) return;
+    fs->prefix.append(bytes);
+    HttpPrefix decision = classify_http_method_prefix(fs->prefix);
+    if (decision == HttpPrefix::NeedMore) {
+      if (fs->prefix.size() > 32) {
+        fs->protocol = ForwardProtocol::Other;
+        fs->prefix.clear();
+        fs->pending_s2c.clear();
+      }
+      return;
+    }
+    std::string buffered = std::move(fs->prefix);
+    fs->prefix.clear();
+    if (decision == HttpPrefix::Http) {
+      fs->protocol = ForwardProtocol::Http;
+      fs->req_parser = std::make_unique<Http1Parser>(true);
+      fs->resp_parser = std::make_unique<Http1Parser>(false);
+      fs->req_parser->feed(buffered.data(), buffered.size());
+      process_http_messages(fs, true, *fs->req_parser);
+      if (!fs->pending_s2c.empty()) {
+        std::string pending = std::move(fs->pending_s2c);
+        fs->pending_s2c.clear();
+        feed_http_s2c(fs, pending);
+      }
+    } else {
+      fs->protocol = ForwardProtocol::Other;
+      fs->pending_s2c.clear();
+    }
+  }
+
+  void sniff_https_s2c(const std::shared_ptr<ForwardSession>& fs,
+                       const std::string& bytes) {
+    if (!fs || !fs->sniff) return;
+    if (fs->protocol == ForwardProtocol::Http) {
+      feed_http_s2c(fs, bytes);
+      return;
+    }
+    if (fs->protocol != ForwardProtocol::NeedMore) return;
+    if (fs->pending_s2c.size() + bytes.size() <= kMaxSniffPendingBytes) {
+      fs->pending_s2c.append(bytes);
+    } else {
+      fs->pending_s2c.clear();
+    }
+  }
+
   void pump_forward_write(const std::shared_ptr<ForwardSession>& fs,
                           bool to_upstream) {
     if (!fs || fs->closed) return;
+    if (fs->intercept_https) {
+      pump_tls_forward_write(fs, to_upstream);
+      return;
+    }
     ForwardWriteQueue& queue = to_upstream ? fs->c2s : fs->s2c;
     if (queue.writing || queue.items.empty()) return;
     if (to_upstream) {
@@ -1503,6 +1684,7 @@ struct TransportManager::Impl {
     }
     queue.current = std::move(queue.items.front());
     queue.items.pop_front();
+    queue.current_offset = 0;
     queue.writing = true;
     update_forward_queue_stats(fs);
     int rc = 0;
@@ -1529,6 +1711,470 @@ struct TransportManager::Impl {
     }
   }
 
+  // ---- HTTPS interception TLS helpers -------------------------------------
+
+  static std::string ssl_error_detail() {
+    const unsigned long code = ERR_get_error();
+    if (code == 0) return "tls protocol error";
+    char buffer[256] = {0};
+    ERR_error_string_n(code, buffer, sizeof(buffer));
+    return std::string(buffer);
+  }
+
+  void retire_tls_endpoint(TlsEndpoint& ep) {
+    if (ep.ssl != nullptr) {
+      retired_ssl.push_back(ep.ssl);
+      ep.ssl = nullptr;
+    }
+    ep.rbio = nullptr;
+    ep.wbio = nullptr;
+    ep.handshake_done = false;
+    ep.socket_writing = false;
+    ep.tls_closed = false;
+    // write_buf is intentionally kept: a pending socket write may still
+    // reference its storage until its completion callback runs.
+  }
+
+  bool create_memory_ssl(SSL_CTX* ctx, bool server, TlsEndpoint* ep,
+                         std::string* error) {
+    if (ctx == nullptr || ep == nullptr) {
+      if (error) *error = "TLS context is unavailable";
+      return false;
+    }
+    ERR_clear_error();
+    SSL* ssl = SSL_new(ctx);
+    if (ssl == nullptr) {
+      if (error) *error = "could not create the TLS session: " + ssl_error_detail();
+      return false;
+    }
+    BIO* rbio = BIO_new(BIO_s_mem());
+    BIO* wbio = BIO_new(BIO_s_mem());
+    if (rbio == nullptr || wbio == nullptr) {
+      BIO_free(rbio);
+      BIO_free(wbio);
+      SSL_free(ssl);
+      if (error) *error = "could not allocate the TLS buffers";
+      return false;
+    }
+    // An empty memory BIO must look like "retry", not EOF, to OpenSSL.
+    BIO_set_mem_eof_return(rbio, -1);
+    SSL_set_bio(ssl, rbio, wbio);
+    if (server) {
+      SSL_set_accept_state(ssl);
+    } else {
+      SSL_set_connect_state(ssl);
+    }
+    ep->ssl = ssl;
+    ep->rbio = rbio;
+    ep->wbio = wbio;
+    ep->handshake_done = false;
+    ep->socket_writing = false;
+    ep->tls_closed = false;
+    return true;
+  }
+
+  void reset_forward_timer(const std::shared_ptr<ForwardSession>& fs,
+                           std::int64_t timeout_ms) {
+    if (!fs || fs->connect_timer == nullptr) return;
+    uv_timer_stop(fs->connect_timer);
+    uv_timer_start(fs->connect_timer, &Impl::forward_connect_timer_cb,
+                   static_cast<std::uint64_t>(timeout_ms), 0);
+  }
+
+  static void tls_upstream_write_cb(uv_write_t* req, int status) {
+    auto* ctx = static_cast<ForwardUpstreamCtx*>(req->data);
+    if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
+    ctx->impl->on_tls_socket_write(ctx->session, true, status);
+  }
+
+  void flush_tls_output(const std::shared_ptr<ForwardSession>& fs,
+                        bool to_upstream) {
+    if (!fs || fs->closed) return;
+    TlsEndpoint& ep = to_upstream ? fs->upstream_tls : fs->client_tls;
+    if (ep.ssl == nullptr || ep.wbio == nullptr || ep.socket_writing) return;
+    if (BIO_ctrl_pending(ep.wbio) <= 0) return;
+    if (to_upstream) {
+      if (fs->upstream_handle == nullptr || fs->upstream_ctx == nullptr) return;
+    } else if (fs->client == nullptr) {
+      return;
+    }
+    char buffer[65536];
+    const int n = BIO_read(ep.wbio, buffer, static_cast<int>(sizeof(buffer)));
+    if (n <= 0) return;
+    ep.write_buf.assign(buffer, static_cast<std::size_t>(n));
+    ep.socket_writing = true;
+    int rc = 0;
+    if (to_upstream) {
+      uv_buf_t out = uv_buf_init(const_cast<char*>(ep.write_buf.data()),
+                                 static_cast<unsigned int>(ep.write_buf.size()));
+      fs->upstream_ctx->write_req.data = fs->upstream_ctx;
+      rc = uv_write(&fs->upstream_ctx->write_req,
+                    reinterpret_cast<uv_stream_t*>(fs->upstream_handle), &out, 1,
+                    &Impl::tls_upstream_write_cb);
+    } else {
+      rc = fs->client->write(
+          ep.write_buf.data(), ep.write_buf.size(),
+          [this, fs](int status) { on_tls_socket_write(fs, false, status); });
+    }
+    if (rc != 0) {
+      ep.socket_writing = false;
+      ep.write_buf.clear();
+      finish_forward_session(fs,
+                             std::string("tls write failed: ") + uv_error_string(rc),
+                             "write failed");
+    }
+  }
+
+  void encrypt_tls_current(const std::shared_ptr<ForwardSession>& fs,
+                           bool to_upstream) {
+    if (!fs || fs->closed) return;
+    ForwardWriteQueue& queue = to_upstream ? fs->c2s : fs->s2c;
+    TlsEndpoint& ep = to_upstream ? fs->upstream_tls : fs->client_tls;
+    if (!queue.writing || ep.ssl == nullptr || !ep.handshake_done) return;
+    while (queue.current_offset < queue.current.size()) {
+      ERR_clear_error();
+      const int n = SSL_write(
+          ep.ssl, queue.current.data() + queue.current_offset,
+          static_cast<int>(queue.current.size() - queue.current_offset));
+      if (n > 0) {
+        queue.current_offset += static_cast<std::size_t>(n);
+        continue;
+      }
+      const int err = SSL_get_error(ep.ssl, n);
+      if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        flush_tls_output(fs, to_upstream);
+        return;
+      }
+      const std::string detail = ssl_error_detail();
+      finish_forward_session(
+          fs,
+          std::string(to_upstream ? "upstream tls write failed: "
+                                  : "client tls write failed: ") +
+              detail,
+          "write failed");
+      return;
+    }
+    flush_tls_output(fs, to_upstream);
+    if (fs->closed) return;
+    if (!ep.socket_writing &&
+        (ep.wbio == nullptr || BIO_ctrl_pending(ep.wbio) == 0)) {
+      const std::size_t size = queue.current.size();
+      queue.writing = false;
+      queue.current.clear();
+      queue.current_offset = 0;
+      if (queue.pending_bytes >= size) {
+        queue.pending_bytes -= size;
+      } else {
+        queue.pending_bytes = 0;
+      }
+      update_forward_queue_stats(fs);
+      pump_tls_forward_write(fs, to_upstream);
+    }
+  }
+
+  void pump_tls_forward_write(const std::shared_ptr<ForwardSession>& fs,
+                              bool to_upstream) {
+    if (!fs || fs->closed) return;
+    ForwardWriteQueue& queue = to_upstream ? fs->c2s : fs->s2c;
+    if (queue.writing || queue.items.empty()) return;
+    TlsEndpoint& ep = to_upstream ? fs->upstream_tls : fs->client_tls;
+    if (ep.ssl == nullptr || !ep.handshake_done) return;
+    if (ep.socket_writing ||
+        (ep.wbio != nullptr && BIO_ctrl_pending(ep.wbio) > 0)) {
+      flush_tls_output(fs, to_upstream);
+      return;
+    }
+    if (to_upstream) {
+      if (!fs->upstream_connected || fs->upstream_handle == nullptr ||
+          fs->upstream_ctx == nullptr) {
+        return;
+      }
+    } else if (fs->client == nullptr) {
+      return;
+    }
+    queue.current = std::move(queue.items.front());
+    queue.items.pop_front();
+    queue.current_offset = 0;
+    queue.writing = true;
+    update_forward_queue_stats(fs);
+    encrypt_tls_current(fs, to_upstream);
+  }
+
+  void on_tls_socket_write(const std::shared_ptr<ForwardSession>& fs,
+                           bool to_upstream, int status) {
+    if (!fs || fs->closed) return;
+    TlsEndpoint& ep = to_upstream ? fs->upstream_tls : fs->client_tls;
+    ep.socket_writing = false;
+    ep.write_buf.clear();
+    if (status != 0) {
+      finish_forward_session(
+          fs,
+          std::string(to_upstream ? "upstream tls write failed: "
+                                  : "client tls write failed: ") +
+              uv_error_string(status),
+          "write failed");
+      return;
+    }
+    if (ep.wbio != nullptr && BIO_ctrl_pending(ep.wbio) > 0) {
+      flush_tls_output(fs, to_upstream);
+      if (fs->closed) return;
+      if (ep.socket_writing) return;
+    }
+    if (!ep.handshake_done) {
+      if (ep.wbio != nullptr && BIO_ctrl_pending(ep.wbio) == 0) {
+        if (to_upstream) {
+          drive_upstream_tls(fs);
+        } else {
+          drive_client_tls(fs);
+        }
+      }
+      return;
+    }
+    ForwardWriteQueue& queue = to_upstream ? fs->c2s : fs->s2c;
+    if (!queue.writing) {
+      pump_tls_forward_write(fs, to_upstream);
+      return;
+    }
+    if (queue.current_offset < queue.current.size()) {
+      encrypt_tls_current(fs, to_upstream);
+      return;
+    }
+    if (ep.wbio != nullptr && BIO_ctrl_pending(ep.wbio) > 0) {
+      flush_tls_output(fs, to_upstream);
+      return;
+    }
+    const std::size_t size = queue.current.size();
+    queue.writing = false;
+    queue.current.clear();
+    queue.current_offset = 0;
+    if (queue.pending_bytes >= size) {
+      queue.pending_bytes -= size;
+    } else {
+      queue.pending_bytes = 0;
+    }
+    update_forward_queue_stats(fs);
+    pump_tls_forward_write(fs, to_upstream);
+  }
+
+  void on_tls_plaintext(const std::shared_ptr<ForwardSession>& fs,
+                        bool from_client, const std::string& bytes) {
+    if (!fs || fs->closed || bytes.empty()) return;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      auto listener = listener_locked(fs->listener_id);
+      if (listener) {
+        auto it = listener->sessions.find(fs->session_id);
+        if (it != listener->sessions.end()) {
+          Accepted& session = *it->second;
+          if (from_client) {
+            session.received_bytes += bytes.size();
+            listener->received_bytes += bytes.size();
+            accepted_event_locked(
+                session, {{"type", "recv"}, {"payload", bytes_json(bytes)}});
+            listener->traffic.add(fs->session_id, "c2s", bytes);
+          } else {
+            session.sent_bytes += bytes.size();
+            listener->sent_bytes += bytes.size();
+            accepted_event_locked(
+                session, {{"type", "send"}, {"payload", bytes_json(bytes)}});
+            listener->traffic.add(fs->session_id, "s2c", bytes);
+          }
+        }
+      }
+    }
+    if (from_client) {
+      sniff_https_c2s(fs, bytes);
+    } else {
+      sniff_https_s2c(fs, bytes);
+    }
+    enqueue_forward_write(fs, from_client, bytes);
+  }
+
+  void drive_client_tls(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || fs->closed) return;
+    TlsEndpoint& ep = fs->client_tls;
+    if (ep.ssl == nullptr) return;
+    if (!ep.handshake_done) {
+      ERR_clear_error();
+      const int rc = SSL_do_handshake(ep.ssl);
+      if (rc == 1) {
+        ep.handshake_done = true;
+        emit_tls_ready(fs);
+        flush_tls_output(fs, false);
+        if (fs->closed) return;
+        if (fs->phase == ForwardSession::TlsPhase::ClientHandshake) {
+          fs->phase = ForwardSession::TlsPhase::UpstreamConnect;
+          reset_forward_timer(fs, kForwardConnectTimeoutMs);
+          begin_upstream_resolve(fs);
+          if (fs->closed) return;
+        }
+      } else {
+        const int err = SSL_get_error(ep.ssl, rc);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+          flush_tls_output(fs, false);
+          return;
+        }
+        const std::string detail = ssl_error_detail();
+        finish_forward_session(fs, "client tls handshake failed: " + detail,
+                               "tls handshake failed");
+        return;
+      }
+    }
+    if (fs->closed) return;
+    char buffer[65536];
+    for (;;) {
+      if (fs->closed) return;
+      ERR_clear_error();
+      const int n = SSL_read(ep.ssl, buffer, static_cast<int>(sizeof(buffer)));
+      if (n > 0) {
+        on_tls_plaintext(fs, true,
+                         std::string(buffer, static_cast<std::size_t>(n)));
+        continue;
+      }
+      const int err = SSL_get_error(ep.ssl, n);
+      if (err == SSL_ERROR_WANT_READ) break;
+      if (err == SSL_ERROR_WANT_WRITE) {
+        flush_tls_output(fs, false);
+        break;
+      }
+      if (err == SSL_ERROR_ZERO_RETURN) {
+        ep.tls_closed = true;
+        flush_tls_output(fs, false);
+        finish_forward_session(fs, "", "peer closed");
+        return;
+      }
+      if (err == SSL_ERROR_SYSCALL) {
+        const unsigned long code = ERR_get_error();
+        if (code == 0) {
+          ep.tls_closed = true;
+          flush_tls_output(fs, false);
+          finish_forward_session(fs, "", "peer closed", false);
+          return;
+        }
+        char detail[256] = {0};
+        ERR_error_string_n(code, detail, sizeof(detail));
+        finish_forward_session(fs, std::string("client tls read failed: ") + detail,
+                               "tls read failed");
+        return;
+      }
+      const std::string detail = ssl_error_detail();
+      finish_forward_session(fs, "client tls read failed: " + detail,
+                             "tls read failed");
+      return;
+    }
+    flush_tls_output(fs, false);
+  }
+
+  void drive_upstream_tls(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || fs->closed) return;
+    TlsEndpoint& ep = fs->upstream_tls;
+    if (ep.ssl == nullptr) return;
+    if (!ep.handshake_done) {
+      ERR_clear_error();
+      const int rc = SSL_do_handshake(ep.ssl);
+      if (rc == 1) {
+        ep.handshake_done = true;
+        if (fs->phase == ForwardSession::TlsPhase::UpstreamHandshake) {
+          fs->phase = ForwardSession::TlsPhase::Ready;
+          close_forward_timer(fs);
+        }
+        flush_tls_output(fs, true);
+        if (fs->closed) return;
+        pump_tls_forward_write(fs, true);
+        pump_tls_forward_write(fs, false);
+      } else {
+        const int err = SSL_get_error(ep.ssl, rc);
+        if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+          flush_tls_output(fs, true);
+          return;
+        }
+        const std::string detail = ssl_error_detail();
+        finish_forward_session(fs,
+                               "upstream tls handshake failed: " + detail,
+                               "upstream tls handshake failed");
+        return;
+      }
+    }
+    if (fs->closed) return;
+    char buffer[65536];
+    for (;;) {
+      if (fs->closed) return;
+      ERR_clear_error();
+      const int n = SSL_read(ep.ssl, buffer, static_cast<int>(sizeof(buffer)));
+      if (n > 0) {
+        on_tls_plaintext(fs, false,
+                         std::string(buffer, static_cast<std::size_t>(n)));
+        continue;
+      }
+      const int err = SSL_get_error(ep.ssl, n);
+      if (err == SSL_ERROR_WANT_READ) break;
+      if (err == SSL_ERROR_WANT_WRITE) {
+        flush_tls_output(fs, true);
+        break;
+      }
+      if (err == SSL_ERROR_ZERO_RETURN) {
+        ep.tls_closed = true;
+        flush_tls_output(fs, true);
+        finish_forward_session(fs, "", "upstream closed");
+        return;
+      }
+      if (err == SSL_ERROR_SYSCALL) {
+        const unsigned long code = ERR_get_error();
+        if (code == 0) {
+          ep.tls_closed = true;
+          flush_tls_output(fs, true);
+          finish_forward_session(fs, "", "upstream closed");
+          return;
+        }
+        char detail[256] = {0};
+        ERR_error_string_n(code, detail, sizeof(detail));
+        finish_forward_session(fs, std::string("upstream tls read failed: ") + detail,
+                               "upstream tls read failed");
+        return;
+      }
+      const std::string detail = ssl_error_detail();
+      finish_forward_session(fs, "upstream tls read failed: " + detail,
+                             "upstream tls read failed");
+      return;
+    }
+    flush_tls_output(fs, true);
+  }
+
+  void on_tls_ciphertext(const std::shared_ptr<ForwardSession>& fs,
+                         bool from_client, const std::string& bytes) {
+    if (!fs || fs->closed || bytes.empty()) return;
+    if (from_client && !fs->client_hello_done) {
+      fs->client_hello.feed(bytes.data(), bytes.size());
+      if (fs->client_hello.status() == TlsClientHelloParser::Status::Parsed) {
+        fs->client_sni = fs->client_hello.result().sni;
+        fs->client_hello_done = true;
+      } else if (fs->client_hello.done()) {
+        fs->client_hello_done = true;
+      }
+    }
+    TlsEndpoint& ep = from_client ? fs->client_tls : fs->upstream_tls;
+    if (ep.ssl == nullptr || ep.rbio == nullptr) return;
+    ERR_clear_error();
+    const int written =
+        BIO_write(ep.rbio, bytes.data(), static_cast<int>(bytes.size()));
+    if (written <= 0) {
+      finish_forward_session(fs, "tls input failed", "tls read failed");
+      return;
+    }
+    if (from_client) {
+      drive_client_tls(fs);
+    } else {
+      drive_upstream_tls(fs);
+    }
+    if (fs->closed) return;
+    // Retry an SSL_write that previously asked for more input on this side.
+    if (from_client) {
+      if (fs->s2c.writing) encrypt_tls_current(fs, false);
+    } else {
+      if (fs->c2s.writing) encrypt_tls_current(fs, true);
+    }
+  }
+
   static void forward_tcp_write_cb(uv_write_t* req, int status) {
     auto* ctx = static_cast<ForwardUpstreamCtx*>(req->data);
     if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
@@ -1542,6 +2188,7 @@ struct TransportManager::Impl {
     const std::size_t size = queue.current.size();
     queue.writing = false;
     queue.current.clear();
+    queue.current_offset = 0;
     if (queue.pending_bytes >= size) {
       queue.pending_bytes -= size;
     } else {
@@ -1578,6 +2225,7 @@ struct TransportManager::Impl {
                               bool close_client = true) {
     if (!fs || fs->closed) return;
     fs->closed = true;
+    fs->phase = ForwardSession::TlsPhase::None;
     if (fs->resp_parser && !fs->resp_failed) {
       fs->resp_parser->finish();
       process_http_messages(fs, false, *fs->resp_parser);
@@ -1592,6 +2240,8 @@ struct TransportManager::Impl {
       fs->resolve_req = nullptr;
       fs->resolve_ctx = nullptr;
     }
+    retire_tls_endpoint(fs->client_tls);
+    retire_tls_endpoint(fs->upstream_tls);
     close_forward_upstream(fs);
     if (fs->client != nullptr) {
       uvcpp::uvcpp_tcp_client* client = fs->client;
@@ -1600,9 +2250,11 @@ struct TransportManager::Impl {
     }
     fs->c2s.items.clear();
     fs->c2s.current.clear();
+    fs->c2s.current_offset = 0;
     fs->c2s.pending_bytes = 0;
     fs->s2c.items.clear();
     fs->s2c.current.clear();
+    fs->s2c.current_offset = 0;
     fs->s2c.pending_bytes = 0;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
@@ -1665,10 +2317,44 @@ struct TransportManager::Impl {
       return;
     }
     fs->upstream_connected = true;
-    close_forward_timer(fs);
+    if (!fs->intercept_https) {
+      close_forward_timer(fs);
+    }
     if (fs->upstream_handle == nullptr) {
       finish_forward_session(fs, "upstream connection is unavailable",
                              "upstream connection is unavailable");
+      return;
+    }
+    if (fs->intercept_https) {
+      std::string tls_error;
+      if (!create_memory_ssl(fs->upstream_ctx_ssl, false, &fs->upstream_tls,
+                             &tls_error)) {
+        finish_forward_session(fs,
+                               "upstream tls setup failed: " +
+                                   (tls_error.empty() ? std::string("TLS context unavailable")
+                                                      : tls_error),
+                               "upstream tls setup failed");
+        return;
+      }
+      struct sockaddr_in addr4;
+      struct sockaddr_in6 addr6;
+      const bool is_ip = uv_ip4_addr(fs->forward_host.c_str(), 0, &addr4) == 0 ||
+                         uv_ip6_addr(fs->forward_host.c_str(), 0, &addr6) == 0;
+      if (!is_ip && !fs->forward_host.empty()) {
+        SSL_set_tlsext_host_name(fs->upstream_tls.ssl, fs->forward_host.c_str());
+      }
+      const int tls_read_rc = uv_read_start(
+          reinterpret_cast<uv_stream_t*>(fs->upstream_handle),
+          &Impl::udp_alloc_cb, &Impl::forward_tcp_read_cb);
+      if (tls_read_rc != 0) {
+        finish_forward_session(
+            fs, "upstream read start failed: " + uv_error_string(tls_read_rc),
+            "upstream read start failed");
+        return;
+      }
+      fs->phase = ForwardSession::TlsPhase::UpstreamHandshake;
+      reset_forward_timer(fs, kTlsHandshakeTimeoutMs);
+      drive_upstream_tls(fs);
       return;
     }
     const int rc = uv_read_start(reinterpret_cast<uv_stream_t*>(fs->upstream_handle),
@@ -1704,6 +2390,10 @@ struct TransportManager::Impl {
   void on_upstream_data(const std::shared_ptr<ForwardSession>& fs,
                         const std::string& bytes) {
     if (!fs || fs->closed || bytes.empty()) return;
+    if (fs->intercept_https) {
+      on_tls_ciphertext(fs, false, bytes);
+      return;
+    }
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       auto listener = listener_locked(fs->listener_id);
@@ -1724,6 +2414,12 @@ struct TransportManager::Impl {
 
   void on_upstream_end(const std::shared_ptr<ForwardSession>& fs, int status) {
     if (!fs || fs->closed) return;
+    if (fs->intercept_https && status == UV_EOF &&
+        !fs->upstream_tls.handshake_done) {
+      finish_forward_session(fs, "upstream tls handshake failed: connection closed",
+                             "upstream tls handshake failed");
+      return;
+    }
     if (status == UV_EOF) {
       finish_forward_session(fs, "", "upstream closed");
     } else {
@@ -1735,8 +2431,29 @@ struct TransportManager::Impl {
   static void forward_connect_timer_cb(uv_timer_t* handle) {
     auto* ctx = static_cast<ConnectTimerCtx*>(handle->data);
     if (ctx == nullptr || ctx->impl == nullptr || !ctx->session) return;
-    if (ctx->session->closed || ctx->session->upstream_connected) return;
-    ctx->impl->finish_forward_session(ctx->session, "upstream connect timed out",
+    auto fs = ctx->session;
+    if (fs->closed) return;
+    if (fs->intercept_https) {
+      switch (fs->phase) {
+        case ForwardSession::TlsPhase::ClientHandshake:
+          ctx->impl->finish_forward_session(fs, "client tls handshake timed out",
+                                            "tls handshake timed out");
+          break;
+        case ForwardSession::TlsPhase::UpstreamConnect:
+          ctx->impl->finish_forward_session(fs, "upstream connect timed out",
+                                            "upstream connect timed out");
+          break;
+        case ForwardSession::TlsPhase::UpstreamHandshake:
+          ctx->impl->finish_forward_session(fs, "upstream tls handshake timed out",
+                                            "upstream tls handshake failed");
+          break;
+        default:
+          break;
+      }
+      return;
+    }
+    if (fs->upstream_connected) return;
+    ctx->impl->finish_forward_session(fs, "upstream connect timed out",
                                       "upstream connect timed out");
   }
 
@@ -1808,9 +2525,36 @@ struct TransportManager::Impl {
     impl->connect_upstream(fs, addr);
   }
 
+  void begin_upstream_resolve(const std::shared_ptr<ForwardSession>& fs) {
+    if (!fs || fs->closed) return;
+    auto* ctx = new ResolveCtx();
+    ctx->impl = this;
+    ctx->session = fs;
+    ctx->req.data = ctx;
+    fs->resolve_ctx = ctx;
+    fs->resolve_req = &ctx->req;
+    struct addrinfo hints;
+    std::memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    const std::string port_text = std::to_string(fs->forward_port);
+    const int rc = uv_getaddrinfo(loop_uv(), &ctx->req, &Impl::forward_resolve_cb,
+                                  fs->forward_host.c_str(), port_text.c_str(), &hints);
+    if (rc != 0) {
+      fs->resolve_req = nullptr;
+      fs->resolve_ctx = nullptr;
+      delete ctx;
+      finish_forward_session(fs, "upstream resolve failed: " + uv_error_string(rc),
+                             "upstream resolve failed");
+    }
+  }
+
   void start_forward(const std::string& listener_id, const std::string& session_id,
                      uvcpp::uvcpp_tcp_client* client, const std::string& forward_host,
-                     int forward_port, const std::string& fallback_host, bool sniff) {
+                     int forward_port, const std::string& fallback_host, bool sniff,
+                     bool intercept_https = false, SSL_CTX* server_ctx = nullptr,
+                     SSL_CTX* upstream_tls_ctx = nullptr) {
     auto fs = std::make_shared<ForwardSession>();
     fs->listener_id = listener_id;
     fs->session_id = session_id;
@@ -1819,6 +2563,9 @@ struct TransportManager::Impl {
     fs->forward_port = forward_port;
     fs->fallback_host = fallback_host;
     fs->sniff = sniff;
+    fs->intercept_https = intercept_https;
+    fs->server_ctx = server_ctx;
+    fs->upstream_ctx_ssl = upstream_tls_ctx;
     forward_sessions[session_id] = fs;
 
     auto* timer = new uv_timer_t();
@@ -1832,30 +2579,25 @@ struct TransportManager::Impl {
       return;
     }
     fs->connect_timer = timer;
+    if (intercept_https) {
+      fs->phase = ForwardSession::TlsPhase::ClientHandshake;
+      uv_timer_start(timer, &Impl::forward_connect_timer_cb,
+                     static_cast<std::uint64_t>(kTlsHandshakeTimeoutMs), 0);
+      std::string tls_error;
+      if (!create_memory_ssl(server_ctx, true, &fs->client_tls, &tls_error)) {
+        finish_forward_session(
+            fs,
+            "client tls setup failed: " +
+                (tls_error.empty() ? std::string("TLS context unavailable")
+                                   : tls_error),
+            "tls setup failed");
+        return;
+      }
+      return;
+    }
     uv_timer_start(timer, &Impl::forward_connect_timer_cb,
                    static_cast<std::uint64_t>(kForwardConnectTimeoutMs), 0);
-
-    auto* ctx = new ResolveCtx();
-    ctx->impl = this;
-    ctx->session = fs;
-    ctx->req.data = ctx;
-    fs->resolve_ctx = ctx;
-    fs->resolve_req = &ctx->req;
-    struct addrinfo hints;
-    std::memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    hints.ai_protocol = IPPROTO_TCP;
-    const std::string port_text = std::to_string(forward_port);
-    const int rc = uv_getaddrinfo(loop_uv(), &ctx->req, &Impl::forward_resolve_cb,
-                                  forward_host.c_str(), port_text.c_str(), &hints);
-    if (rc != 0) {
-      fs->resolve_req = nullptr;
-      fs->resolve_ctx = nullptr;
-      delete ctx;
-      finish_forward_session(fs, "upstream resolve failed: " + uv_error_string(rc),
-                             "upstream resolve failed");
-    }
+    begin_upstream_resolve(fs);
   }
 
   void on_forward_client_read(const std::shared_ptr<ForwardSession>& fs,
@@ -1864,6 +2606,10 @@ struct TransportManager::Impl {
     if (result.event == uvcpp::net_read_event::DATA) {
       if (result.data == nullptr || result.size == 0) return;
       const std::string bytes(result.data, result.size);
+      if (fs->intercept_https) {
+        on_tls_ciphertext(fs, true, bytes);
+        return;
+      }
       {
         std::lock_guard<std::mutex> lock(state_mutex);
         auto listener = listener_locked(fs->listener_id);
@@ -2239,6 +2985,11 @@ struct TransportManager::Impl {
   }
 
   void sweep() {
+    for (SSL* ssl : retired_ssl) {
+      if (ssl != nullptr) SSL_free(ssl);
+    }
+    retired_ssl.clear();
+
     for (uvcpp::uvcpp_tcp_client* client : retired) {
       if (client != nullptr) delete client;
     }
@@ -2386,10 +3137,22 @@ struct TransportManager::Impl {
     active.clear();
     for (auto* client : retired) delete client;
     retired.clear();
+    for (SSL* ssl : retired_ssl) {
+      if (ssl != nullptr) SSL_free(ssl);
+    }
+    retired_ssl.clear();
     forward_sessions.clear();
     for (auto* server : retired_servers) delete server;
     retired_servers.clear();
     for (auto& item : listeners) {
+      if (item.second->tls_server_ctx != nullptr) {
+        SSL_CTX_free(item.second->tls_server_ctx);
+        item.second->tls_server_ctx = nullptr;
+      }
+      if (item.second->tls_client_ctx != nullptr) {
+        SSL_CTX_free(item.second->tls_client_ctx);
+        item.second->tls_client_ctx = nullptr;
+      }
       close_listener_udp_forwards(*item.second);
       if (item.second->tcp != nullptr) {
         delete item.second->tcp;
@@ -2423,8 +3186,11 @@ struct TransportManager::Impl {
   }
 };
 
-TransportManager::TransportManager(std::string executable_path) : impl_(new Impl()) {
+TransportManager::TransportManager(std::string executable_path,
+                                   std::filesystem::path certs_dir)
+    : impl_(new Impl()) {
   impl_->executable_path = std::move(executable_path);
+  impl_->certs_dir = std::move(certs_dir);
   impl_->thread = std::thread([this] { impl_->run_loop(); });
   std::unique_lock<std::mutex> lock(impl_->ready_mutex);
   impl_->ready_cv.wait(lock, [this] { return impl_->ready; });
@@ -2659,41 +3425,82 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
   {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
     listener = impl_->listener_locked(id);
-    if (!listener) {
-      if (error) *error = "listener not found";
-      return false;
-    }
-    const auto fail_start = [&](const std::string& message) {
-      listener->state = "error";
-      listener->error = message;
-      listener->stopped_at = now_iso8601();
-      impl_->listener_event_locked(*listener, {{"type", "error"}, {"error", message}});
-      if (error) *error = message;
-      return false;
-    };
-    if (!listener->config.intercept.empty()) {
-      return fail_start("intercept mode not implemented yet");
-    }
-    std::string validation_error;
-    if (!validate_listener_config(listener->config, &validation_error)) {
-      return fail_start(validation_error);
-    }
-    if (listener->config.isolated) {
-      if (listener->child && listener->child->running()) return true;
+  }
+  if (!listener) {
+    if (error) *error = "listener not found";
+    return false;
+  }
+  const auto fail_start = [&](const std::string& message) {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener->state = "error";
+    listener->error = message;
+    listener->stopped_at = now_iso8601();
+    listener->runtime_cert_pem.clear();
+    listener->runtime_key_pem.clear();
+    listener->runtime_ephemeral = false;
+    impl_->listener_event_locked(*listener, {{"type", "error"}, {"error", message}});
+    if (error) *error = message;
+    return false;
+  };
+
+  ListenerConfig config;
+  std::string immediate_error;
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    config = listener->config;
+    if (!config.intercept.empty() && config.intercept != "https") {
+      immediate_error = "intercept mode not implemented yet";
     } else {
-      if (listener->state == "listening") return true;
-      listener->state = "starting";
+      std::string validation_error;
+      if (!validate_listener_config(config, &validation_error)) {
+        immediate_error = validation_error;
+      } else if (config.isolated) {
+        if (listener->child && listener->child->running()) return true;
+      } else if (listener->state == "listening") {
+        return true;
+      }
     }
   }
-  if (listener->config.isolated) {
+  if (!immediate_error.empty()) return fail_start(immediate_error);
+
+  ListenerConfig launch_config = config;
+  if (config.intercept == "https") {
+    ResolvedCertificate resolved;
+    std::string cert_error;
+    if (!resolve_certificate(config.cert_id, config.cert_pem, config.key_pem,
+                             impl_->certs_dir, &resolved, &cert_error)) {
+      return fail_start(cert_error.empty() ? "certificate could not be resolved"
+                                           : cert_error);
+    }
+    {
+      std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      listener->runtime_cert_pem = resolved.cert_pem;
+      listener->runtime_key_pem = resolved.key_pem;
+      listener->runtime_ephemeral = resolved.ephemeral;
+    }
+    // The isolated child receives the resolved PEM pair over the private IPC
+    // channel; certId is a parent-side reference and is cleared there.
+    launch_config.cert_id.clear();
+    launch_config.cert_pem = resolved.cert_pem;
+    launch_config.key_pem = resolved.key_pem;
+    launch_config.has_custom_cert = true;
+  }
+
+  if (config.isolated) {
     listener->child.reset(
-        new ListenerChildService(impl_->executable_path, listener->config));
+        new ListenerChildService(impl_->executable_path, launch_config));
     std::string child_error;
     if (!listener->child->start(&child_error)) {
       std::lock_guard<std::mutex> lock(impl_->state_mutex);
       listener->state = "error";
       listener->error = child_error.empty() ? "listener child failed to start"
                                             : child_error;
+      listener->stopped_at = now_iso8601();
+      listener->runtime_cert_pem.clear();
+      listener->runtime_key_pem.clear();
+      listener->runtime_ephemeral = false;
+      impl_->listener_event_locked(*listener,
+                                   {{"type", "error"}, {"error", listener->error}});
       listener->child.reset();
       if (error) *error = listener->error;
       return false;
@@ -2704,6 +3511,10 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
     listener->error.clear();
     listener->started_at = now_iso8601();
     return true;
+  }
+  {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    listener->state = "starting";
   }
   if (!impl_->post([this, id] { impl_->start_listener_loop(id); })) {
     if (error) *error = "transport manager is stopping";

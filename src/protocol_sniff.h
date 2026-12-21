@@ -145,6 +145,7 @@ CaptureDraft build_http_capture_draft(const Http1Message& request,
                                       const std::string& fallback_host,
                                       std::int64_t started_ms,
                                       std::int64_t duration_ms,
-                                      const std::string& started_at);
+                                      const std::string& started_at,
+                                      const std::string& scheme = "http");
 
 }  // namespace uvscope

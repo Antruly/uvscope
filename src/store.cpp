@@ -166,6 +166,21 @@ bool validate_listener_config(const ListenerConfig& config, std::string* error) 
     if (error) *error = "invalid listener";
     return false;
   }
+  if (config.intercept != "" && config.intercept != "https" &&
+      config.intercept != "mysql-tls") {
+    if (error) *error = "intercept must be empty, https or mysql-tls";
+    return false;
+  }
+  if (!config.intercept.empty() && config.transport != "tcp") {
+    if (error) *error = "intercept requires transport \"tcp\"";
+    return false;
+  }
+  if (!config.intercept.empty() &&
+      (config.forward_host.empty() || config.forward_port <= 0 ||
+       config.forward_port > 65535)) {
+    if (error) *error = "intercept requires an upstream forward target";
+    return false;
+  }
   if (!config.forward_host.empty()) {
     if (config.forward_port <= 0 || config.forward_port > 65535) {
       if (error) *error = "forwardPort must be between 1 and 65535";
@@ -178,15 +193,6 @@ bool validate_listener_config(const ListenerConfig& config, std::string* error) 
     }
   } else if (config.forward_port != 0) {
     if (error) *error = "forwardPort requires forwardHost";
-    return false;
-  }
-  if (config.intercept != "" && config.intercept != "https" &&
-      config.intercept != "mysql-tls") {
-    if (error) *error = "intercept must be empty, https or mysql-tls";
-    return false;
-  }
-  if (!config.intercept.empty() && config.transport != "tcp") {
-    if (error) *error = "intercept requires transport \"tcp\"";
     return false;
   }
   if (config.cache_limit_bytes < 64 * 1024 ||
