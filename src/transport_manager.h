@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -67,6 +68,13 @@ class TransportManager {
   nlohmann::json listener_traffic(const std::string& id, std::uint64_t after,
                                   int limit) const;
   bool listener_clear_traffic(const std::string& id, std::string* error);
+  // Registers a process-wide listener traffic stream. The sink may be invoked
+  // from any thread (transport loop or isolated child IPC thread) and must be
+  // thread-safe and non-blocking; messages are
+  // {"type":"traffic","event":{...}} and {"type":"cleared"}.
+  void set_traffic_sink(
+      std::function<void(const std::string& listener_id,
+                         const nlohmann::json& message)> sink);
   nlohmann::json listener_captures(const std::string& id,
                                    const std::string& category,
                                    const std::string& q, int limit,
