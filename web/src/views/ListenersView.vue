@@ -1000,6 +1000,8 @@ onBeforeUnmount(stopPolling)
 
     <template v-if="selected">
       <ListenerTrafficPanel
+        :listener-id="selected.id"
+        :listener-name="selected.name"
         :forwarding="selectedForwarding"
         :events="trafficEvents"
         :received-bytes="selected.receivedBytes ?? 0"

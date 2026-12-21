@@ -20,6 +20,7 @@ const props = withDefaults(
 
 const emit = defineEmits<{
   copy: []
+  copySql: [value: string]
   export: [format: 'json' | 'text']
 }>()
 
@@ -185,7 +186,20 @@ function bytesText(value?: number) {
       <section v-if="capture.sql !== undefined" class="capture-section">
         <div class="capture-section__head">
           <span>{{ t('listeners.captures.fields.sql') }}</span>
-          <span v-if="capture.truncated" class="chip chip--warn">{{ t('listeners.captures.fields.truncated') }}</span>
+          <span class="capture-section__actions">
+            <span v-if="capture.truncated" class="chip chip--warn">{{ t('listeners.captures.fields.truncated') }}</span>
+            <button
+              type="button"
+              class="button button--sm capture-section__copy"
+              :disabled="!capture.sql"
+              :title="t('listeners.captures.copySql')"
+              :aria-label="t('listeners.captures.copySql')"
+              @click="emit('copySql', capture.sql || '')"
+            >
+              <Icon name="copy" :size="13" />
+              {{ t('listeners.captures.copySql') }}
+            </button>
+          </span>
         </div>
         <pre class="capture-sql mono">{{ capture.sql || '—' }}</pre>
       </section>
