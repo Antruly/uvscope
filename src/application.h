@@ -27,6 +27,7 @@
 #include "store.h"
 #include "supervisor.h"
 #include "terminal_manager.h"
+#include "traffic_hub.h"
 #include "transport_manager.h"
 #include "ws_manager.h"
 
@@ -134,6 +135,7 @@ class Application {
   std::unique_ptr<Supervisor> supervisor_;
   std::unique_ptr<CertificateManager> certificates_;
   PreviewStore previews_;
+  std::shared_ptr<TrafficHub> traffic_hub_;
   uvcpp::uvcpp_web_app app_;
   AppMetrics metrics_;
   std::chrono::steady_clock::time_point started_;

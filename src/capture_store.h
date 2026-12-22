@@ -107,6 +107,11 @@ class TrafficLog {
  public:
   TrafficLog();
 
+  // Appends one chunk and returns the complete event object stored in the
+  // ring: {seq, at, sessionId, direction, payload}.
+  nlohmann::json add_event(const std::string& session_id,
+                           const std::string& direction,
+                           const std::string& bytes);
   std::uint64_t add(const std::string& session_id, const std::string& direction,
                     const std::string& bytes);
   nlohmann::json query(std::uint64_t after, int limit) const;

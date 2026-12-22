@@ -78,11 +78,85 @@ bool listener_config_from_json(const nlohmann::json& value, ListenerConfig* conf
   return true;
 }
 
+namespace {
+
+// Bridges the child TransportManager's traffic sink (transport loop thread)
+// onto the child's libuv loop, which owns the IPC channel. Only the async
+// callback sends IPC frames.
+struct ChildTrafficPusher {
+  std::mutex mutex;
+  bool closed = false;
+  std::atomic<bool> async_ready{false};
+  std::deque<nlohmann::json> queue;
+  uv_async_t async{};
+  IpcChannel* channel = nullptr;
+
+  void push(const nlohmann::json& message) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (closed) return;
+    queue.push_back(message);
+    if (async_ready.load()) uv_async_send(&async);
+  }
+
+  void drain() {
+    std::deque<nlohmann::json> local;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      local.swap(queue);
+    }
+    if (channel == nullptr) return;
+    nlohmann::json events = nlohmann::json::array();
+    auto flush_events = [&] {
+      if (events.empty()) return;
+      std::string send_error;
+      channel->send({{"type", "traffic-push"}, {"events", events}}, &send_error);
+      events = nlohmann::json::array();
+    };
+    for (const auto& item : local) {
+      if (!item.is_object()) continue;
+      const std::string type = item.value("type", std::string());
+      if (type == "traffic") {
+        const auto event = item.value("event", nlohmann::json());
+        if (event.is_object()) events.push_back(event);
+      } else if (type == "cleared") {
+        flush_events();
+        std::string send_error;
+        channel->send({{"type", "traffic-cleared"}}, &send_error);
+      }
+    }
+    flush_events();
+  }
+
+  void close() {
+    std::lock_guard<std::mutex> lock(mutex);
+    closed = true;
+    queue.clear();
+    async_ready.store(false);
+  }
+};
+
+}  // namespace
+
 int run_listener_child(const std::string& endpoint) {
   uv_loop_t loop;
   if (uv_loop_init(&loop) != 0) return 1;
   TransportManager manager;
   IpcChannel channel(&loop);
+  ChildTrafficPusher traffic_pusher;
+  traffic_pusher.channel = &channel;
+  traffic_pusher.async.data = &traffic_pusher;
+  const bool traffic_async_ready =
+      uv_async_init(
+          &loop, &traffic_pusher.async,
+          [](uv_async_t* handle) {
+            auto* self = static_cast<ChildTrafficPusher*>(handle->data);
+            if (self != nullptr) self->drain();
+          }) == 0;
+  if (traffic_async_ready) traffic_pusher.async_ready.store(true);
+  manager.set_traffic_sink(
+      [&traffic_pusher](const std::string&, const nlohmann::json& message) {
+        traffic_pusher.push(message);
+      });
   std::string listener_id;
   struct Telemetry {
     TransportManager* manager = nullptr;
@@ -259,10 +333,15 @@ int run_listener_child(const std::string& endpoint) {
       },
       500, 500);
   uv_run(&loop, UV_RUN_DEFAULT);
+  manager.set_traffic_sink(nullptr);
+  traffic_pusher.close();
   channel.close();
   uv_timer_stop(&telemetry_timer);
   uv_close(reinterpret_cast<uv_handle_t*>(&telemetry_timer), nullptr);
-  for (int i = 0; i < 8 && uv_loop_alive(&loop); ++i) uv_run(&loop, UV_RUN_NOWAIT);
+  if (traffic_async_ready) {
+    uv_close(reinterpret_cast<uv_handle_t*>(&traffic_pusher.async), nullptr);
+  }
+  for (int i = 0; i < 32 && uv_loop_alive(&loop); ++i) uv_run(&loop, UV_RUN_NOWAIT);
   uv_loop_close(&loop);
   return 0;
 }
@@ -299,6 +378,16 @@ struct ListenerChildService::Impl {
   mutable bool request_pending = false;
   mutable nlohmann::json request_result = nlohmann::json::object();
   mutable std::string request_error;
+  std::function<void(const nlohmann::json&)> traffic_sink;
+
+  void dispatch_traffic_sink(const nlohmann::json& message) {
+    std::function<void(const nlohmann::json&)> sink;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      sink = traffic_sink;
+    }
+    if (sink) sink(message);
+  }
 
   ListenerConfig config_copy() const {
     std::lock_guard<std::mutex> lock(mutex);
@@ -343,6 +432,21 @@ struct ListenerChildService::Impl {
     }
     if (type == "telemetry") {
       update_telemetry(message);
+      return;
+    }
+    if (type == "traffic-push") {
+      const auto events = message.value("events", nlohmann::json::array());
+      if (events.is_array()) {
+        for (const auto& event : events) {
+          if (event.is_object()) {
+            dispatch_traffic_sink({{"type", "traffic"}, {"event", event}});
+          }
+        }
+      }
+      return;
+    }
+    if (type == "traffic-cleared") {
+      dispatch_traffic_sink({{"type", "cleared"}});
       return;
     }
     if (type == "result") {
@@ -815,6 +919,12 @@ bool ListenerChildService::clear_captures(std::string* error) const {
     return false;
   }
   return true;
+}
+
+void ListenerChildService::set_traffic_sink(
+    std::function<void(const nlohmann::json&)> sink) {
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->traffic_sink = std::move(sink);
 }
 
 int ListenerChildService::pid() const {

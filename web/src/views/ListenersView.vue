@@ -74,6 +74,7 @@ const sessionSeq = ref(0)
 const trafficEvents = ref<TrafficEvent[]>([])
 const trafficSeq = ref(0)
 const clearingTraffic = ref(false)
+const trafficLiveState = ref<'idle' | 'connecting' | 'open' | 'closed'>('idle')
 
 const certificates = ref<ManagedCertificate[]>([])
 const certLoading = ref(false)
@@ -94,7 +95,11 @@ const sessionLog = ref<HTMLElement | null>(null)
 let timer: number | undefined
 let inFlight = false
 let again = false
-let trafficEpoch = 0
+let trafficSocket: WebSocket | null = null
+let trafficReconnectTimer: number | undefined
+let trafficReconnectDelay = 1000
+let trafficManualClose = false
+let pageActive = false
 
 const selected = computed(() => listeners.value.find((item) => item.id === selectedId.value) || null)
 const selectedSession = computed(
@@ -271,7 +276,7 @@ async function loadListeners() {
       savingEdit.value = false
       trafficEvents.value = []
       trafficSeq.value = 0
-      trafficEpoch += 1
+      closeTrafficSocket()
     }
   } catch {
     // Polling is best-effort.
@@ -407,7 +412,7 @@ async function deleteListener(listener: ListenerInfo) {
       savingEdit.value = false
       trafficEvents.value = []
       trafficSeq.value = 0
-      trafficEpoch += 1
+      closeTrafficSocket()
     }
     await refreshAll(true)
     ui.notify('success', t('listeners.notify.deleted'))
@@ -426,7 +431,9 @@ function selectListener(id: string) {
   sessionSeq.value = 0
   trafficEvents.value = []
   trafficSeq.value = 0
-  trafficEpoch += 1
+  closeTrafficSocket()
+  trafficReconnectDelay = 1000
+  connectTrafficSocket(id)
   editOpen.value = false
   savingEdit.value = false
   void refreshAll(true)
@@ -495,58 +502,148 @@ async function pollListenerEvents(listener: ListenerInfo) {
   }
 }
 
-async function pollTraffic(listener: ListenerInfo) {
-  if (clearingTraffic.value) return
-  const epoch = trafficEpoch
-  try {
-    const response = await get<{
-      ok: boolean
-      events?: TrafficEvent[]
-      firstSeq?: number
-      nextSeq?: number
-    }>(`/api/transport/listeners/${listener.id}/traffic?after=${trafficSeq.value}&limit=200`)
-    if (!response.ok || epoch !== trafficEpoch || selectedId.value !== listener.id) return
-    if ((response.nextSeq ?? 0) < trafficSeq.value) {
-      trafficEvents.value = []
-      trafficSeq.value = 0
+function clearTrafficReconnect() {
+  if (trafficReconnectTimer !== undefined) {
+    window.clearTimeout(trafficReconnectTimer)
+    trafficReconnectTimer = undefined
+  }
+}
+
+function closeTrafficSocket() {
+  clearTrafficReconnect()
+  if (trafficSocket) {
+    const socket = trafficSocket
+    trafficSocket = null
+    try {
+      socket.close()
+    } catch {
+      // Ignore sockets that are already closing.
     }
-    const incoming = response.events ?? []
-    if (incoming.length) {
-      trafficEvents.value.push(...incoming)
+  }
+  trafficLiveState.value = 'idle'
+}
+
+function scheduleTrafficReconnect(listenerId: string) {
+  clearTrafficReconnect()
+  if (!pageActive || listenerId !== selectedId.value) return
+  const delay = trafficReconnectDelay
+  trafficReconnectDelay = Math.min(trafficReconnectDelay * 2, 5000)
+  trafficReconnectTimer = window.setTimeout(() => {
+    trafficReconnectTimer = undefined
+    if (pageActive && selectedId.value === listenerId) {
+      connectTrafficSocket(listenerId)
+    }
+  }, delay)
+}
+
+function connectTrafficSocket(listenerId: string) {
+  if (!listenerId) {
+    closeTrafficSocket()
+    return
+  }
+  if (trafficSocket && trafficSocket.url.includes(
+        `/api/transport/listeners/${encodeURIComponent(listenerId)}/traffic/ws`) &&
+      (trafficSocket.readyState === WebSocket.OPEN ||
+       trafficSocket.readyState === WebSocket.CONNECTING)) {
+    return
+  }
+  clearTrafficReconnect()
+  if (trafficSocket) {
+    const old = trafficSocket
+    trafficSocket = null
+    try {
+      old.close()
+    } catch {
+      // Ignore sockets that are already closing.
+    }
+  }
+  trafficManualClose = false
+  trafficLiveState.value = 'connecting'
+  const scheme = location.protocol === 'https:' ? 'wss://' : 'ws://'
+  const url =
+    `${scheme}${location.host}/api/transport/listeners/${encodeURIComponent(listenerId)}` +
+    `/traffic/ws?after=${trafficSeq.value}`
+  let socket: WebSocket
+  try {
+    socket = new WebSocket(url)
+  } catch {
+    trafficSocket = null
+    trafficLiveState.value = 'closed'
+    scheduleTrafficReconnect(listenerId)
+    return
+  }
+  trafficSocket = socket
+  socket.onopen = () => {
+    if (trafficSocket !== socket) return
+    trafficReconnectDelay = 1000
+    trafficLiveState.value = 'open'
+  }
+  socket.onmessage = (event: MessageEvent) => {
+    if (trafficSocket !== socket) return
+    if (typeof event.data !== 'string') return
+    let message: {
+      type?: string
+      event?: TrafficEvent
+    }
+    try {
+      message = JSON.parse(event.data)
+    } catch {
+      return
+    }
+    if (!message || typeof message !== 'object') return
+    if (message.type === 'traffic') {
+      const incoming = message.event
+      if (!incoming || typeof incoming.seq !== 'number') return
+      const lastLocal = trafficEvents.value.length
+        ? trafficEvents.value[trafficEvents.value.length - 1].seq
+        : 0
+      if (incoming.seq <= lastLocal) return
+      trafficEvents.value.push(incoming)
       if (trafficEvents.value.length > 2000) {
         trafficEvents.value = trafficEvents.value.slice(-2000)
       }
-      const last = incoming[incoming.length - 1]
-      if (last && last.seq > trafficSeq.value) trafficSeq.value = last.seq
+      if (incoming.seq > trafficSeq.value) trafficSeq.value = incoming.seq
+    } else if (message.type === 'cleared') {
+      trafficEvents.value = []
+      trafficSeq.value = 0
+    } else if (message.type === 'hello') {
+      if (trafficLiveState.value === 'connecting') trafficLiveState.value = 'open'
+    } else if (message.type === 'closed') {
+      trafficManualClose = true
+      clearTrafficReconnect()
+      trafficLiveState.value = 'closed'
     }
-  } catch {
-    // Polling is best-effort.
+  }
+  socket.onclose = () => {
+    if (trafficSocket !== socket) return
+    trafficSocket = null
+    trafficLiveState.value = 'closed'
+    if (!trafficManualClose) scheduleTrafficReconnect(listenerId)
+  }
+  socket.onerror = () => {
+    if (trafficSocket !== socket) return
+    if (trafficLiveState.value === 'open') trafficLiveState.value = 'closed'
   }
 }
 
 async function clearTraffic() {
   const listener = selected.value
   if (!listener) return
-  const lastLocal = trafficEvents.value.length
-    ? trafficEvents.value[trafficEvents.value.length - 1].seq
-    : 0
-  const resumeSeq = Math.max(trafficSeq.value, lastLocal, listener.trafficNextSeq ?? 0)
-  trafficEpoch += 1
-  trafficEvents.value = []
-  trafficSeq.value = 0
   clearingTraffic.value = true
   try {
     const response = await del<{ ok: boolean; error?: string }>(
       `/api/transport/listeners/${listener.id}/traffic`,
     )
     if (!response.ok) {
-      trafficSeq.value = resumeSeq
       ui.notify('error', t('listeners.notify.clearTrafficFailed'), response.error)
-    } else {
-      ui.notify('success', t('listeners.traffic.cleared'))
+      return
     }
+    if (selectedId.value === listener.id) {
+      trafficEvents.value = []
+      trafficSeq.value = 0
+    }
+    ui.notify('success', t('listeners.traffic.cleared'))
   } catch (err) {
-    trafficSeq.value = resumeSeq
     ui.toastError(err, t('listeners.notify.clearTrafficFailed'))
   } finally {
     clearingTraffic.value = false
@@ -590,7 +687,6 @@ async function refreshAll(force = false) {
     const listener = selected.value
     if (!listener) return
     await pollListenerEvents(listener)
-    await pollTraffic(listener)
     if (listener.transport === 'tcp') {
       await loadSessions(listener)
       if (selectedSessionId.value) {
@@ -680,17 +776,29 @@ function stopPolling() {
 }
 
 onMounted(() => {
+  pageActive = true
   void loadCertificates()
   void refreshAll(true)
   startPolling()
+  if (selectedId.value) connectTrafficSocket(selectedId.value)
 })
 onActivated(() => {
+  pageActive = true
   void loadCertificates()
   void refreshAll(true)
   startPolling()
+  if (selectedId.value) connectTrafficSocket(selectedId.value)
 })
-onDeactivated(stopPolling)
-onBeforeUnmount(stopPolling)
+onDeactivated(() => {
+  pageActive = false
+  stopPolling()
+  closeTrafficSocket()
+})
+onBeforeUnmount(() => {
+  pageActive = false
+  stopPolling()
+  closeTrafficSocket()
+})
 </script>
 
 <template>
@@ -1007,6 +1115,7 @@ onBeforeUnmount(stopPolling)
         :received-bytes="selected.receivedBytes ?? 0"
         :sent-bytes="selected.sentBytes ?? 0"
         :clearing="clearingTraffic"
+        :live-state="trafficLiveState"
         @clear="clearTraffic"
       />
       <ListenerCapturePanel

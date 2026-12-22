@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -45,6 +46,10 @@ class ListenerChildService {
                                 const std::string& format,
                                 std::string* error) const;
   bool clear_captures(std::string* error) const;
+  // Receives {"type":"traffic","event":{...}} and {"type":"cleared"} pushed
+  // by the child. Invoked on the service's IPC loop thread; must be
+  // thread-safe.
+  void set_traffic_sink(std::function<void(const nlohmann::json&)> sink);
   int pid() const;
 
  private:

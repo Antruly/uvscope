@@ -655,6 +655,7 @@ Application::~Application() {
   // them are reset.
   if (supervisor_) supervisor_->stop();
 
+  if (transport_) transport_->set_traffic_sink(nullptr);
   terminal_.reset();
   socks5_.reset();
   transport_.reset();
@@ -745,7 +746,17 @@ bool Application::initialize() {
   proxies_.reset(new ProxyManager(store_, options_.self_path));
   supervisor_.reset(new Supervisor(
       [this](std::function<void()> fn) { app_.post(std::move(fn)); }));
+  traffic_hub_ = std::make_shared<TrafficHub>();
   transport_.reset(new TransportManager(options_.self_path, options_.data_dir / "certs"));
+  {
+    auto hub = traffic_hub_;
+    transport_->set_traffic_sink(
+        [this, hub](const std::string& id, const nlohmann::json& message) {
+          // The sink is called from the transport loop or the isolated child
+          // IPC thread; hop to the app loop before touching WebSockets.
+          app_.post([hub, id, message] { hub->publish(id, message); });
+        });
+  }
   if (!transport_->available()) {
     std::fprintf(stderr, "uvscope: transport sessions unavailable: %s\n",
                  transport_->start_error().c_str());
@@ -2007,6 +2018,9 @@ void Application::register_debug_routes() {
       return;
     }
     store_.delete_listener(*id, nullptr);
+    if (traffic_hub_) {
+      traffic_hub_->close_listener(*id, "listener deleted");
+    }
     send_json(resp, 200, {{"ok", true}});
   });
 
@@ -2183,6 +2197,144 @@ void Application::register_debug_routes() {
              }
              send_json(resp, 200, {{"ok", true}});
            });
+
+  auto attach_traffic_ws = [this](uvcpp::uvcpp_web_ws_request& ws, auto* conn) {
+    using WsConnection = std::remove_pointer_t<decltype(conn)>;
+    (void)sizeof(WsConnection);
+    if (conn == nullptr) return;
+    auto reject = [conn](uvcpp::ws_close_code code, const std::string& reason) {
+      conn->close(code, reason);
+    };
+    auto principal = auth_.current(ws.request());
+    if (!principal || !user_can(principal->user, "debug") ||
+        !store_.module_enabled("tcpudp") || !transport_ ||
+        !transport_->available()) {
+      reject(uvcpp::ws_close_code::POLICY_VIOLATION, "traffic stream is unavailable");
+      return;
+    }
+    // WebSocket is not covered by the same-origin policy; reject cross-site
+    // upgrades explicitly (same rule as the terminal stream).
+    const std::string origin = ws.header("origin");
+    if (!origin.empty()) {
+      const std::size_t scheme = origin.find("://");
+      const std::string authority =
+          scheme == std::string::npos ? origin : origin.substr(scheme + 3);
+      if (authority != ws.header("host")) {
+        reject(uvcpp::ws_close_code::POLICY_VIOLATION, "origin mismatch");
+        return;
+      }
+    }
+    const std::string* id_ptr = ws.param("id");
+    if (id_ptr == nullptr || id_ptr->empty() ||
+        !transport_->listener(*id_ptr).value("ok", false)) {
+      reject(uvcpp::ws_close_code::POLICY_VIOLATION, "listener not found");
+      return;
+    }
+    const std::string listener_id = *id_ptr;
+    std::uint64_t requested_after = 0;
+    if (const std::string* value = ws.query("after")) {
+      if (!value->empty() &&
+          value->find_first_not_of("0123456789") == std::string::npos) {
+        try {
+          requested_after = std::stoull(*value);
+        } catch (...) {
+          requested_after = 0;
+        }
+      }
+    }
+    auto send_json_ws = [conn](const nlohmann::json& message) {
+      const std::string payload = message.dump();
+      conn->send_text(payload.data(), payload.size());
+    };
+    const int kPageLimit = 500;
+    auto first_page = transport_->listener_traffic(listener_id, requested_after, kPageLimit);
+    if (!first_page.value("ok", false)) {
+      reject(uvcpp::ws_close_code::POLICY_VIOLATION, "listener not found");
+      return;
+    }
+    std::uint64_t first_seq = first_page.value("firstSeq", std::uint64_t{0});
+    std::uint64_t snapshot_last = first_page.value("nextSeq", std::uint64_t{0});
+    std::uint64_t effective_after = requested_after;
+    bool reset_stream = false;
+    // A clear resets seq to 1; if the client reconnects with a cursor past
+    // the current ring, resend from the start instead of dropping everything.
+    if (requested_after > snapshot_last) {
+      reset_stream = true;
+      effective_after = 0;
+      first_page = transport_->listener_traffic(listener_id, 0, kPageLimit);
+      if (!first_page.value("ok", false)) {
+        reject(uvcpp::ws_close_code::POLICY_VIOLATION, "listener not found");
+        return;
+      }
+      first_seq = first_page.value("firstSeq", std::uint64_t{0});
+      snapshot_last = first_page.value("nextSeq", std::uint64_t{0});
+    }
+    send_json_ws({{"type", "hello"},
+                  {"listenerId", listener_id},
+                  {"firstSeq", first_seq},
+                  {"nextSeq", snapshot_last}});
+    if (reset_stream) send_json_ws({{"type", "cleared"}});
+    std::uint64_t last_sent_seq = effective_after;
+    std::uint64_t cursor = effective_after;
+    auto page = first_page;
+    for (int pages = 0; pages < 32; ++pages) {
+      const auto events = page.value("events", nlohmann::json::array());
+      if (!events.is_array()) break;
+      for (const auto& event : events) {
+        if (!event.is_object()) continue;
+        const std::uint64_t seq = event.value("seq", std::uint64_t{0});
+        if (seq <= last_sent_seq) continue;
+        send_json_ws({{"type", "traffic"}, {"event", event}});
+        last_sent_seq = seq;
+      }
+      if (events.size() < static_cast<std::size_t>(kPageLimit)) break;
+      const std::uint64_t next_cursor =
+          events.back().value("seq", std::uint64_t{0});
+      if (next_cursor <= cursor || next_cursor >= snapshot_last) break;
+      cursor = next_cursor;
+      page = transport_->listener_traffic(listener_id, cursor, kPageLimit);
+      if (!page.value("ok", false)) break;
+    }
+    auto hub = traffic_hub_;
+    if (!hub) {
+      reject(uvcpp::ws_close_code::INTERNAL_ERROR, "traffic hub is unavailable");
+      return;
+    }
+    const void* conn_key = static_cast<const void*>(conn);
+    hub->subscribe(
+        listener_id, conn_key, last_sent_seq,
+        [conn](const std::string& payload) {
+          conn->send_text(payload.data(), payload.size());
+        },
+        [conn](const std::string& reason) {
+          conn->close(uvcpp::ws_close_code::NORMAL, reason);
+        });
+    conn->on_text([conn](const std::string& text) {
+      auto message = nlohmann::json::parse(text, nullptr, false);
+      if (!message.is_object()) return;
+      if (message.value("type", std::string()) == "ping") {
+        static const std::string pong = R"({"type":"pong"})";
+        conn->send_text(pong.data(), pong.size());
+      }
+    });
+    conn->on_close([this, conn_key](uvcpp::ws_close_code, const std::string&) {
+      if (traffic_hub_) traffic_hub_->unsubscribe(conn_key);
+    });
+    conn->on_error([this, conn_key](int, const std::string&) {
+      if (traffic_hub_) traffic_hub_->unsubscribe(conn_key);
+    });
+  };
+
+  app_.websocket("/api/transport/listeners/:id/traffic/ws",
+                 [attach_traffic_ws](uvcpp::uvcpp_web_ws_request& ws) {
+                   attach_traffic_ws(ws, ws.connection());
+                 });
+  app_.websocket_connect(
+      "/api/transport/listeners/:id/traffic/ws",
+      [attach_traffic_ws](uvcpp::uvcpp_web_ws_request& ws,
+                          uvcpp::uvcpp_web_ws_session& session) {
+        attach_traffic_ws(ws, &session);
+      });
 
   app_.get("/api/transport/listeners/:id/captures",
            [this](uvcpp::uvcpp_web_request& req, uvcpp::uvcpp_web_response& resp,

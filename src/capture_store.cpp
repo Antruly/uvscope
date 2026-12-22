@@ -536,8 +536,9 @@ bool capture_export_data(const nlohmann::json& capture, const std::string& forma
 
 TrafficLog::TrafficLog() = default;
 
-std::uint64_t TrafficLog::add(const std::string& session_id, const std::string& direction,
-                              const std::string& bytes) {
+nlohmann::json TrafficLog::add_event(const std::string& session_id,
+                                     const std::string& direction,
+                                     const std::string& bytes) {
   std::lock_guard<std::mutex> lock(mutex_);
   const std::uint64_t seq = next_seq_++;
   nlohmann::json event = {{"seq", seq},
@@ -547,13 +548,20 @@ std::uint64_t TrafficLog::add(const std::string& session_id, const std::string& 
                           {"payload", binary_json(bytes, kTrafficSampleBytes)}};
   const std::string serialized = event.dump();
   total_bytes_ += serialized.size();
-  events_.push_back({seq, std::move(event), serialized.size()});
+  events_.push_back({seq, event, serialized.size()});
   while (events_.size() > kTrafficMaxEvents || total_bytes_ > kTrafficMaxBytes) {
     if (events_.front().bytes <= total_bytes_) total_bytes_ -= events_.front().bytes;
     else total_bytes_ = 0;
     events_.pop_front();
   }
-  return seq;
+  return event;
+}
+
+std::uint64_t TrafficLog::add(const std::string& session_id,
+                              const std::string& direction,
+                              const std::string& bytes) {
+  const auto event = add_event(session_id, direction, bytes);
+  return event.value("seq", std::uint64_t{0});
 }
 
 nlohmann::json TrafficLog::query(std::uint64_t after, int limit) const {

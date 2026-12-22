@@ -356,6 +356,33 @@ struct TransportManager::Impl {
   std::map<std::string, std::shared_ptr<Listener>> listeners;
   std::filesystem::path certs_dir;
 
+  mutable std::mutex traffic_sink_mutex;
+  std::function<void(const std::string&, const nlohmann::json&)> traffic_sink;
+
+  void set_traffic_sink(
+      std::function<void(const std::string&, const nlohmann::json&)> sink) {
+    std::lock_guard<std::mutex> lock(traffic_sink_mutex);
+    traffic_sink = std::move(sink);
+  }
+
+  // Deliberately never called with state_mutex held so a slow or re-entrant
+  // sink can never invert the transport lock order.
+  void emit_traffic(const std::string& listener_id,
+                    const nlohmann::json& message) {
+    std::function<void(const std::string&, const nlohmann::json&)> sink;
+    {
+      std::lock_guard<std::mutex> lock(traffic_sink_mutex);
+      sink = traffic_sink;
+    }
+    if (sink) sink(listener_id, message);
+  }
+
+  void emit_traffic_event(const std::string& listener_id,
+                          const nlohmann::json& event) {
+    if (event.is_null()) return;
+    emit_traffic(listener_id, {{"type", "traffic"}, {"event", event}});
+  }
+
   // Loop-thread only.
   std::map<std::string, std::unique_ptr<Active>> active;
   std::vector<uvcpp::uvcpp_tcp_client*> retired;
@@ -1302,6 +1329,7 @@ struct TransportManager::Impl {
     bool forwarding = false;
     std::string forward_host;
     int forward_port = 0;
+    nlohmann::json traffic_event;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       auto listener = listener_locked(listener_id);
@@ -1317,9 +1345,10 @@ struct TransportManager::Impl {
         forward_host = listener->config.forward_host;
         forward_port = listener->config.forward_port;
         listener->received_bytes += bytes.size();
-        listener->traffic.add(peer, "c2s", bytes);
+        traffic_event = listener->traffic.add_event(peer, "c2s", bytes);
       }
     }
+    emit_traffic_event(listener_id, traffic_event);
     if (forwarding) {
       int addr_len = 0;
       if (addr->sa_family == AF_INET) {
@@ -1763,25 +1792,29 @@ struct TransportManager::Impl {
   void record_mysql_raw_traffic(const std::shared_ptr<ForwardSession>& fs,
                                 bool from_client, const std::string& bytes) {
     if (!fs || bytes.empty()) return;
-    std::lock_guard<std::mutex> lock(state_mutex);
-    auto listener = listener_locked(fs->listener_id);
-    if (!listener) return;
-    auto it = listener->sessions.find(fs->session_id);
-    if (it == listener->sessions.end()) return;
-    Accepted& session = *it->second;
-    if (from_client) {
-      session.received_bytes += bytes.size();
-      listener->received_bytes += bytes.size();
-      accepted_event_locked(session,
-                            {{"type", "recv"}, {"payload", bytes_json(bytes)}});
-      listener->traffic.add(fs->session_id, "c2s", bytes);
-    } else {
-      session.sent_bytes += bytes.size();
-      listener->sent_bytes += bytes.size();
-      accepted_event_locked(session,
-                            {{"type", "send"}, {"payload", bytes_json(bytes)}});
-      listener->traffic.add(fs->session_id, "s2c", bytes);
+    nlohmann::json traffic_event;
+    {
+      std::lock_guard<std::mutex> lock(state_mutex);
+      auto listener = listener_locked(fs->listener_id);
+      if (!listener) return;
+      auto it = listener->sessions.find(fs->session_id);
+      if (it == listener->sessions.end()) return;
+      Accepted& session = *it->second;
+      if (from_client) {
+        session.received_bytes += bytes.size();
+        listener->received_bytes += bytes.size();
+        accepted_event_locked(session,
+                              {{"type", "recv"}, {"payload", bytes_json(bytes)}});
+        traffic_event = listener->traffic.add_event(fs->session_id, "c2s", bytes);
+      } else {
+        session.sent_bytes += bytes.size();
+        listener->sent_bytes += bytes.size();
+        accepted_event_locked(session,
+                              {{"type", "send"}, {"payload", bytes_json(bytes)}});
+        traffic_event = listener->traffic.add_event(fs->session_id, "s2c", bytes);
+      }
     }
+    emit_traffic_event(fs->listener_id, traffic_event);
   }
 
   void on_mysql_greeting_write(const std::shared_ptr<ForwardSession>& fs,
@@ -2269,6 +2302,7 @@ struct TransportManager::Impl {
   void on_tls_plaintext(const std::shared_ptr<ForwardSession>& fs,
                         bool from_client, const std::string& bytes) {
     if (!fs || fs->closed || bytes.empty()) return;
+    nlohmann::json traffic_event;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       auto listener = listener_locked(fs->listener_id);
@@ -2281,17 +2315,18 @@ struct TransportManager::Impl {
             listener->received_bytes += bytes.size();
             accepted_event_locked(
                 session, {{"type", "recv"}, {"payload", bytes_json(bytes)}});
-            listener->traffic.add(fs->session_id, "c2s", bytes);
+            traffic_event = listener->traffic.add_event(fs->session_id, "c2s", bytes);
           } else {
             session.sent_bytes += bytes.size();
             listener->sent_bytes += bytes.size();
             accepted_event_locked(
                 session, {{"type", "send"}, {"payload", bytes_json(bytes)}});
-            listener->traffic.add(fs->session_id, "s2c", bytes);
+            traffic_event = listener->traffic.add_event(fs->session_id, "s2c", bytes);
           }
         }
       }
     }
+    emit_traffic_event(fs->listener_id, traffic_event);
     if (fs->intercept_mysql) {
       feed_mysql_side(fs, from_client, bytes);
     } else if (from_client) {
@@ -2757,6 +2792,7 @@ struct TransportManager::Impl {
       on_tls_ciphertext(fs, false, bytes);
       return;
     }
+    nlohmann::json traffic_event;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       auto listener = listener_locked(fs->listener_id);
@@ -2767,10 +2803,11 @@ struct TransportManager::Impl {
           listener->sent_bytes += bytes.size();
           accepted_event_locked(*it->second,
                                 {{"type", "send"}, {"payload", bytes_json(bytes)}});
-          listener->traffic.add(fs->session_id, "s2c", bytes);
+          traffic_event = listener->traffic.add_event(fs->session_id, "s2c", bytes);
         }
       }
     }
+    emit_traffic_event(fs->listener_id, traffic_event);
     if (fs->mysql_plain) {
       feed_mysql_side(fs, false, bytes);
     } else {
@@ -3019,6 +3056,7 @@ struct TransportManager::Impl {
         on_tls_ciphertext(fs, true, bytes);
         return;
       }
+      nlohmann::json traffic_event;
       {
         std::lock_guard<std::mutex> lock(state_mutex);
         auto listener = listener_locked(fs->listener_id);
@@ -3029,10 +3067,11 @@ struct TransportManager::Impl {
             listener->received_bytes += bytes.size();
             accepted_event_locked(*it->second,
                                   {{"type", "recv"}, {"payload", bytes_json(bytes)}});
-            listener->traffic.add(fs->session_id, "c2s", bytes);
+            traffic_event = listener->traffic.add_event(fs->session_id, "c2s", bytes);
           }
         }
       }
+      emit_traffic_event(fs->listener_id, traffic_event);
       if (fs->mysql_plain) {
         feed_mysql_side(fs, true, bytes);
       } else {
@@ -3298,13 +3337,15 @@ struct TransportManager::Impl {
     (void)partial;
     if (!mapping || mapping->closed) return;
     mapping->last_active_ms = now_ms();
+    nlohmann::json traffic_event;
     {
       std::lock_guard<std::mutex> lock(state_mutex);
       auto listener = listener_locked(mapping->listener_id);
       if (!listener) return;
       listener->sent_bytes += bytes.size();
-      listener->traffic.add(mapping->peer_key, "s2c", bytes);
+      traffic_event = listener->traffic.add_event(mapping->peer_key, "s2c", bytes);
     }
+    emit_traffic_event(mapping->listener_id, traffic_event);
     send_udp_forward(mapping, bytes, true);
   }
 
@@ -3903,6 +3944,11 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
   if (config.isolated) {
     listener->child.reset(
         new ListenerChildService(impl_->executable_path, launch_config));
+    const std::string child_id = id;
+    listener->child->set_traffic_sink(
+        [this, child_id](const nlohmann::json& message) {
+          impl_->emit_traffic(child_id, message);
+        });
     std::string child_error;
     if (!listener->child->start(&child_error)) {
       std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -3920,10 +3966,15 @@ bool TransportManager::start_listener(const std::string& id, std::string* error)
       return false;
     }
     const auto snapshot = listener->child->snapshot();
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    listener->state = snapshot.value("state", std::string("listening"));
-    listener->error.clear();
-    listener->started_at = now_iso8601();
+    {
+      std::lock_guard<std::mutex> lock(impl_->state_mutex);
+      listener->state = snapshot.value("state", std::string("listening"));
+      listener->error.clear();
+      listener->started_at = now_iso8601();
+    }
+    // A fresh child starts with an empty traffic ring and seq reset to 1.
+    // Notify live subscribers so they drop stale local entries/cursors.
+    impl_->emit_traffic(id, {{"type", "cleared"}});
     return true;
   }
   {
@@ -4253,6 +4304,11 @@ nlohmann::json capture_list_response(const nlohmann::json& source,
 
 }  // namespace
 
+void TransportManager::set_traffic_sink(
+    std::function<void(const std::string&, const nlohmann::json&)> sink) {
+  impl_->set_traffic_sink(std::move(sink));
+}
+
 nlohmann::json TransportManager::listener_traffic(const std::string& id,
                                                   std::uint64_t after,
                                                   int limit) const {
@@ -4301,10 +4357,16 @@ bool TransportManager::listener_clear_traffic(const std::string& id,
     if (listener->config.isolated) child = listener->child;
   }
   if (listener->config.isolated) {
-    if (!child || !child->running()) return true;
+    if (!child || !child->running()) {
+      impl_->emit_traffic(id, {{"type", "cleared"}});
+      return true;
+    }
+    // The child clears its own ring and pushes traffic-cleared back through
+    // its traffic sink, so the parent must not emit a duplicate.
     return child->clear_traffic(error);
   }
   listener->traffic.clear();
+  impl_->emit_traffic(id, {{"type", "cleared"}});
   return true;
 }
 

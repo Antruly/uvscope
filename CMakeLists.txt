@@ -166,6 +166,7 @@ set(UVSCOPE_SOURCES
   src/application.cpp
   src/auth.cpp
   src/capture_store.cpp
+  src/traffic_hub.cpp
   src/certificate.cpp
   src/certificate_manager.cpp
   src/command_seed.cpp
